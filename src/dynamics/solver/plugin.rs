@@ -866,7 +866,6 @@ fn solve_contacts<const USE_BIAS: bool>(
         &solver_config,
         length_unit.0,
         time.delta_secs(),
-        |_| true,
     );
     if USE_BIAS {
         diagnostics.solve_constraints += start.elapsed();
@@ -875,49 +874,143 @@ fn solve_contacts<const USE_BIAS: bool>(
     }
 }
 
-pub(crate) fn solve_contacts_graph<const USE_BIAS: bool>(
+/// Borrow a color's stable contact inventory. The common all-selected case uses
+/// the original contiguous slice; partial colors retain only the admitted
+/// mutable references, without copying constraints or rebinding bodies.
+enum ContactColorSelection<'a> {
+    All(&'a mut [ContactConstraint]),
+    #[cfg(all(feature = "3d", feature = "xpbd_joints"))]
+    Selected(smallvec::SmallVec<[&'a mut ContactConstraint; 8]>),
+}
+
+impl<'a> ContactColorSelection<'a> {
+    #[cfg(all(feature = "3d", feature = "xpbd_joints"))]
+    fn select(
+        constraints: &'a mut [ContactConstraint],
+        accept: &impl Fn(&ContactConstraint) -> bool,
+    ) -> Self {
+        let Some(first_rejected) = constraints.iter().position(|contact| !accept(contact)) else {
+            return Self::All(constraints);
+        };
+        let (prefix, remaining) = constraints.split_at_mut(first_rejected);
+        let mut selected = smallvec::SmallVec::new();
+        selected.extend(prefix.iter_mut());
+        selected.extend(remaining[1..].iter_mut().filter(|contact| accept(contact)));
+        Self::Selected(selected)
+    }
+
+    #[inline]
+    fn visit_mut(&mut self, mut visit: impl FnMut(&mut ContactConstraint)) {
+        match self {
+            Self::All(contacts) => contacts.iter_mut().for_each(&mut visit),
+            #[cfg(all(feature = "3d", feature = "xpbd_joints"))]
+            Self::Selected(contacts) => contacts.iter_mut().for_each(|contact| visit(contact)),
+        }
+    }
+
+    #[inline]
+    fn visit_parallel(&mut self, visit: impl Fn(&mut ContactConstraint) + Send + Sync) {
+        match self {
+            Self::All(contacts) if !contacts.is_empty() => {
+                crate::utils::par_for_each(contacts, 64, |_, contact| visit(contact));
+            }
+            #[cfg(all(feature = "3d", feature = "xpbd_joints"))]
+            Self::Selected(contacts) if !contacts.is_empty() => {
+                crate::utils::par_for_each(contacts, 64, |_, contact| visit(contact));
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn solve<const USE_BIAS: bool>(
+        &mut self,
+        access: &SolverBodiesAccess,
+        max_overlap_solve_speed: f32,
+        delta_secs: f32,
+        serial: bool,
+    ) {
+        let visit = |constraint: &mut ContactConstraint| {
+            solve_contacts_internal::<USE_BIAS>(
+                access,
+                constraint,
+                max_overlap_solve_speed,
+                delta_secs,
+            );
+        };
+        if serial {
+            self.visit_mut(visit);
+        } else {
+            self.visit_parallel(visit);
+        }
+    }
+}
+
+/// The filtered contact inventory for one indivisible substep. Its borrow
+/// prevents graph mutation between relaxation passes and guarantees that the
+/// retained references are still the original solver rows.
+#[cfg(all(feature = "3d", feature = "xpbd_joints"))]
+pub(crate) struct ContactSolveSelection<'a> {
+    colors: smallvec::SmallVec<
+        [ContactColorSelection<'a>; crate::dynamics::solver::constraint_graph::GRAPH_COLOR_COUNT],
+    >,
+}
+
+#[cfg(all(feature = "3d", feature = "xpbd_joints"))]
+impl<'a> ContactSolveSelection<'a> {
+    pub(crate) fn new(
+        graph: &'a mut ConstraintGraph,
+        accept: impl Fn(&ContactConstraint) -> bool,
+    ) -> Self {
+        Self {
+            colors: graph
+                .colors
+                .iter_mut()
+                .map(|color| ContactColorSelection::select(&mut color.contact_constraints, &accept))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn solve<const USE_BIAS: bool>(
+        &mut self,
+        solver_bodies: &mut SolverBodies,
+        solver_config: &SolverConfig,
+        length_unit: f32,
+        delta_secs: f32,
+    ) {
+        let speed = solver_config.max_overlap_solve_speed * length_unit;
+        let access = solver_bodies.access();
+        // Unchanged graph order: overflow first serially, then independent colors.
+        self.colors[COLOR_OVERFLOW_INDEX].solve::<USE_BIAS>(&access, speed, delta_secs, true);
+        for color in self.colors.iter_mut().take(COLOR_OVERFLOW_INDEX) {
+            color.solve::<USE_BIAS>(&access, speed, delta_secs, false);
+        }
+    }
+}
+
+fn solve_contacts_graph<const USE_BIAS: bool>(
     solver_bodies: &mut SolverBodies,
     constraint_graph: &mut ConstraintGraph,
     solver_config: &SolverConfig,
     length_unit: f32,
     delta_secs: f32,
-    accept: impl Fn(&ContactConstraint) -> bool + Sync,
 ) {
-    let max_overlap_solve_speed = solver_config.max_overlap_solve_speed * length_unit;
+    let speed = solver_config.max_overlap_solve_speed * length_unit;
     let access = solver_bodies.access();
     // Solve overflow constraints serially. They have lower priority, so they are solved first.
-    for constraint in constraint_graph.colors[COLOR_OVERFLOW_INDEX]
-        .contact_constraints
-        .iter_mut()
-    {
-        if accept(constraint) {
-            solve_contacts_internal::<USE_BIAS>(
-                &access,
-                constraint,
-                max_overlap_solve_speed,
-                delta_secs,
-            );
-        }
-    }
+    ContactColorSelection::All(
+        &mut constraint_graph.colors[COLOR_OVERFLOW_INDEX].contact_constraints,
+    )
+    .solve::<USE_BIAS>(&access, speed, delta_secs, true);
 
     // Solve contact constraints in each color in parallel.
     for color in constraint_graph
         .colors
         .iter_mut()
         .take(COLOR_OVERFLOW_INDEX)
-        .filter(|color| !color.contact_constraints.is_empty())
     {
-        crate::utils::par_for_each(&mut color.contact_constraints, 64, |_i, constraint| {
-            if !accept(constraint) {
-                return;
-            }
-            solve_contacts_internal::<USE_BIAS>(
-                &access,
-                constraint,
-                max_overlap_solve_speed,
-                delta_secs,
-            );
-        });
+        ContactColorSelection::All(&mut color.contact_constraints)
+            .solve::<USE_BIAS>(&access, speed, delta_secs, false);
     }
 }
 
@@ -1212,4 +1305,75 @@ fn inverse_on_free_axes(inv_inertia: SymmetricTensor) -> SymmetricTensor {
         Vec3::ZERO,
     ));
     (inv_inertia + locked).inverse_or_zero() - locked
+}
+
+#[cfg(all(test, feature = "3d", feature = "xpbd_joints"))]
+mod contact_selection_tests {
+    use super::*;
+    use crate::collision::contact_types::ContactId;
+    use core::cell::Cell;
+
+    fn contact(id: u32, manifold_index: usize) -> ContactConstraint {
+        ContactConstraint {
+            body_index1: SolverBodyIndex::INVALID,
+            body_index2: SolverBodyIndex::INVALID,
+            relative_dominance: 0,
+            friction: 0.0,
+            restitution: 0.0,
+            tangent_velocity: Vector::ZERO,
+            normal: Vector::Y,
+            tangent1: Vector::X,
+            points: Vec::new(),
+            contact_id: ContactId(id),
+            manifold_index,
+        }
+    }
+
+    #[test]
+    fn retained_contact_selection_tests_each_row_once_and_preserves_order_and_identity() {
+        let mut graph = ConstraintGraph::default();
+        graph.colors[COLOR_OVERFLOW_INDEX].contact_constraints =
+            vec![contact(3, 0), contact(9, 0), contact(3, 1), contact(4, 0)];
+        graph.colors[0].contact_constraints = vec![contact(9, 0)];
+        graph.colors[1].contact_constraints = vec![contact(4, 1), contact(3, 2)];
+        let calls = Cell::new(0);
+        {
+            let mut selection = ContactSolveSelection::new(&mut graph, |row| {
+                calls.set(calls.get() + 1);
+                row.contact_id.0 != 9
+            });
+            assert_eq!(calls.get(), 7);
+            assert!(matches!(selection.colors[1], ContactColorSelection::All(_)));
+            let mut order = Vec::new();
+            for _ in 0..16 {
+                selection.colors[COLOR_OVERFLOW_INDEX].visit_mut(|row| {
+                    order.push((row.contact_id.0, row.manifold_index));
+                    row.relative_dominance += 1;
+                });
+                selection.colors[0].visit_mut(|_| panic!("excluded color"));
+                selection.colors[1].visit_mut(|row| row.relative_dominance += 1);
+            }
+            assert_eq!(calls.get(), 7);
+            assert!(
+                order
+                    .chunks_exact(3)
+                    .all(|pass| pass == [(3, 0), (3, 1), (4, 0)])
+            );
+        }
+        assert_eq!(
+            graph.colors[COLOR_OVERFLOW_INDEX]
+                .contact_constraints
+                .iter()
+                .map(|row| row.relative_dominance)
+                .collect::<Vec<_>>(),
+            vec![16, 0, 16, 16],
+        );
+        assert_eq!(graph.colors[0].contact_constraints[0].relative_dominance, 0);
+        assert!(
+            graph.colors[1]
+                .contact_constraints
+                .iter()
+                .all(|row| row.relative_dominance == 16)
+        );
+    }
 }

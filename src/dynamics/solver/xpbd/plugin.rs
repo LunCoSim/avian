@@ -243,20 +243,19 @@ fn relax_joint_contact_velocities(
         dt,
         JointSolverPhase::ProjectVelocities,
     );
+    // Contact and island membership is immutable during these coupled passes.
+    // Select each color once, retaining the native constraint rows and order.
+    let selection_started = crate::utils::Instant::now();
+    let mut contacts =
+        crate::dynamics::solver::plugin::ContactSolveSelection::new(&mut graph, |contact| {
+            islands
+                .contact_node(contact.contact_id)
+                .is_some_and(|node| coupled_islands.binary_search(&node.island_id()).is_ok())
+        });
+    diagnostics.relax_velocities += selection_started.elapsed();
     for _ in 0..iterations.iterations.get() {
         let start = crate::utils::Instant::now();
-        crate::dynamics::solver::plugin::solve_contacts_graph::<false>(
-            &mut solver_bodies,
-            &mut graph,
-            &config,
-            length_unit.0,
-            dt,
-            |contact| {
-                islands
-                    .contact_node(contact.contact_id)
-                    .is_some_and(|node| coupled_islands.binary_search(&node.island_id()).is_ok())
-            },
-        );
+        contacts.solve::<false>(&mut solver_bodies, &config, length_unit.0, dt);
         diagnostics.relax_velocities += start.elapsed();
         apply_xpbd_joint_pass::<FixedJoint>(
             &mut solver_bodies,

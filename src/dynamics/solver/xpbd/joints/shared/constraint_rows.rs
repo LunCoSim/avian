@@ -373,6 +373,27 @@ pub(crate) struct VelocityRowCache {
     motor: Option<VelocityMotor>,
 }
 
+impl VelocityRowCache {
+    /// The softness of the prepared velocity drive.
+    pub(crate) fn motor_softness(&self) -> Option<f64> {
+        self.motor.map(|motor| motor.softness)
+    }
+
+    /// Whether the drive ended its last substep at its torque limit. A drive at its
+    /// limit applies a constant torque and does not resist a contact.
+    pub(crate) fn motor_is_saturated(&self) -> bool {
+        self.motor
+            .is_some_and(|motor| motor.accumulated.abs() >= motor.cap * (1.0 - 1e-6))
+    }
+
+    /// Count an impulse the drive already applied this substep against its budget.
+    pub(crate) fn add_motor_impulse(&mut self, impulse: f32) {
+        if let Some(motor) = &mut self.motor {
+            motor.accumulated += f64::from(impulse);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct VelocityMotor {
     target: f64,

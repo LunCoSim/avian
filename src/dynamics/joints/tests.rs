@@ -1428,3 +1428,643 @@ fn disabled_body_does_not_become_a_fixed_joint_anchor_or_damping_sink() {
         assert_eq!(forces.torque(), Vec3::ZERO);
     }
 }
+
+/// Contacts on jointed bodies, solved at 8 substeps and 8 coupled passes.
+#[cfg(feature = "3d")]
+mod articulated_contacts {
+    use super::*;
+
+    const DT: f32 = 1.0 / 60.0;
+
+    fn app(gravity: Vec3) -> App {
+        let mut app = create_app();
+        app.insert_resource(Time::<Fixed>::from_seconds(f64::from(DT)))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
+                1.0 / 60.0,
+            )))
+            .insert_resource(Gravity(gravity))
+            .insert_resource(SubstepCount(8));
+        // The solver stages must have one defined order.
+        app.edit_schedule(SubstepSchedule, |schedule| {
+            schedule.set_build_settings(bevy::ecs::schedule::ScheduleBuildSettings {
+                ambiguity_detection: bevy::ecs::schedule::LogLevel::Error,
+                ..Default::default()
+            });
+        });
+        app.finish();
+        app
+    }
+
+    fn deepest(app: &App) -> f32 {
+        app.world()
+            .resource::<ContactGraph>()
+            .iter_active_touching()
+            .flat_map(|pair| &pair.manifolds)
+            .flat_map(|manifold| &manifold.points)
+            .map(|point| point.penetration)
+            .fold(0.0, f32::max)
+    }
+
+    /// A 343 kg chassis on an 18 kg wheel.
+    fn rover(app: &mut App, velocity: Vec3) -> [Entity; 3] {
+        let chassis = app
+            .world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                NoAutoMass,
+                Mass(343.0),
+                NoAutoAngularInertia,
+                AngularInertia::new(Vec3::new(132.0, 190.0, 67.0)),
+                Transform::from_xyz(0.9, 0.2, 0.85),
+                LinearVelocity(velocity),
+                SleepingDisabled,
+            ))
+            .id();
+        let wheel = app
+            .world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                NoAutoMass,
+                Mass(18.0),
+                NoAutoAngularInertia,
+                AngularInertia::new(Vec3::new(1.95, 1.09, 1.09)),
+                Collider::sphere(0.465),
+                Transform::default(),
+                LinearVelocity(velocity),
+                SpeculativeCcd::MAX,
+                SleepingDisabled,
+            ))
+            .id();
+        let hinge = app
+            .world_mut()
+            .spawn((
+                RevoluteJoint::new(chassis, wheel)
+                    .with_hinge_axis(Vector::X)
+                    .with_local_anchor1(Vector::new(-0.9, -0.2, -0.85)),
+                JointCollisionDisabled,
+                JointForces::default(),
+            ))
+            .id();
+        [chassis, wheel, hinge]
+    }
+
+    #[test]
+    fn wheel_carrying_a_chassis_stops_at_a_strut() {
+        let mut app = app(Vec3::ZERO);
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::cylinder(0.05, 2.0),
+            Transform::from_xyz(0.0, 0.0, -1.0),
+        ));
+        let [chassis, wheel, hinge] = rover(&mut app, Vec3::new(0.0, 0.0, -2.4));
+        let (mut depth, mut reaction, mut separation): (f32, f32, f32) = (0.0, 0.0, 0.0);
+        for _ in 0..60 {
+            app.update();
+            depth = depth.max(deepest(&app));
+            let world = app.world();
+            reaction = reaction.max(world.get::<JointForces>(hinge).unwrap().force().length());
+            let at = |body: Entity, anchor: Vec3| {
+                let transform = world.get::<Transform>(body).unwrap();
+                transform.translation + transform.rotation * anchor
+            };
+            separation = separation
+                .max(at(chassis, Vec3::new(-0.9, -0.2, -0.85)).distance(at(wheel, Vec3::ZERO)));
+        }
+        println!("STRUT depth_m={depth} reaction_n={reaction} joint_m={separation}");
+        assert!(depth < 0.001, "{depth} m");
+        assert!(separation < 0.001, "{separation} m");
+        assert!(
+            reaction > 1000.0,
+            "the hinge reports the impact: {reaction} N"
+        );
+    }
+
+    /// A 4000 kg load on a 180 kg foot must hold on a slope inside its friction cone.
+    #[test]
+    fn loaded_foot_holds_on_a_slope() {
+        let angle = 0.12_f32;
+        let mut app = app(Vec3::new(1.62 * angle.sin(), -1.62 * angle.cos(), 0.0));
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::cuboid(100.0, 1.0, 100.0),
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            Friction::new(0.8),
+        ));
+        let load = app
+            .world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                NoAutoMass,
+                Mass(4000.0),
+                NoAutoAngularInertia,
+                AngularInertia::new(Vec3::splat(4000.0)),
+                Transform::from_xyz(0.0, 1.0, 0.0),
+                SleepingDisabled,
+            ))
+            .id();
+        let foot = app
+            .world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                NoAutoMass,
+                Mass(180.0),
+                NoAutoAngularInertia,
+                AngularInertia::new(Vec3::splat(60.0)),
+                Collider::cuboid(3.0, 0.2, 3.0),
+                Transform::from_xyz(0.0, 0.1, 0.0),
+                Friction::new(0.8),
+                SleepingDisabled,
+            ))
+            .id();
+        app.world_mut().spawn((
+            FixedJoint::new(load, foot).with_local_anchor1(Vector::new(0.0, -0.9, 0.0)),
+            JointCollisionDisabled,
+        ));
+        for _ in 0..30 {
+            app.update();
+        }
+        let start = app.world().get::<Transform>(load).unwrap().translation;
+        for _ in 0..300 {
+            app.update();
+        }
+        let drift = app.world().get::<Transform>(load).unwrap().translation - start;
+        println!("SLOPE drift_m={drift}");
+        assert!(drift.length() < 0.002, "{drift}");
+    }
+
+    /// Internal joint and contact impulses must not create momentum.
+    #[test]
+    fn impact_between_mechanisms_conserves_momentum() {
+        let mut app = app(Vec3::ZERO);
+        let [chassis, wheel, _] = rover(&mut app, Vec3::new(0.0, 0.0, -2.0));
+        let target = app
+            .world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                NoAutoMass,
+                Mass(500.0),
+                NoAutoAngularInertia,
+                AngularInertia::new(Vec3::splat(100.0)),
+                Collider::cuboid(2.0, 2.0, 0.2),
+                Transform::from_xyz(0.0, 0.0, -1.0),
+                SleepingDisabled,
+            ))
+            .id();
+        let momentum = |app: &App| -> Vec3 {
+            [(chassis, 343.0), (wheel, 18.0), (target, 500.0)]
+                .into_iter()
+                .map(|(body, mass)| app.world().get::<LinearVelocity>(body).unwrap().0 * mass)
+                .sum()
+        };
+        let before = momentum(&app);
+        for _ in 0..60 {
+            app.update();
+        }
+        let after = momentum(&app);
+        let speed = app
+            .world()
+            .get::<LinearVelocity>(target)
+            .unwrap()
+            .0
+            .length();
+        println!("MOMENTUM before={before} after={after} target_mps={speed}");
+        assert!(speed > 0.1);
+        assert!((after - before).length() < 1e-3 * before.length());
+    }
+
+    fn body(app: &mut App, mass: f32, inertia: f32, at: Vec3) -> Entity {
+        app.world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                NoAutoMass,
+                Mass(mass),
+                NoAutoAngularInertia,
+                AngularInertia::new(Vec3::splat(inertia)),
+                Transform::from_translation(at),
+                SleepingDisabled,
+            ))
+            .id()
+    }
+
+    fn ground(app: &mut App, friction: f32) {
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::cuboid(200.0, 1.0, 200.0),
+            Transform::from_xyz(0.0, -0.5, 0.0),
+            Friction::new(friction),
+        ));
+    }
+
+    fn speed(app: &App, body: Entity) -> Vec3 {
+        app.world().get::<LinearVelocity>(body).unwrap().0
+    }
+
+    /// A load fixed to a foot on the ground, as `[load, foot, joint]`.
+    fn loaded_foot(app: &mut App, load_mass: f32, foot_mass: f32, friction: f32) -> [Entity; 3] {
+        let load = body(app, load_mass, load_mass, Vec3::new(0.0, 1.0, 0.0));
+        let foot = body(app, foot_mass, foot_mass, Vec3::new(0.0, 0.1, 0.0));
+        app.world_mut()
+            .entity_mut(foot)
+            .insert((Collider::cuboid(3.0, 0.2, 3.0), Friction::new(friction)));
+        let joint = app
+            .world_mut()
+            .spawn((
+                FixedJoint::new(load, foot).with_local_anchor1(Vector::new(0.0, -0.9, 0.0)),
+                JointCollisionDisabled,
+                JointForces::default(),
+            ))
+            .id();
+        [load, foot, joint]
+    }
+
+    /// The Coulomb threshold must see the load carried through the joint: a slope
+    /// below `atan(mu)` holds, and one above it accelerates at `g (sin - mu cos)`.
+    #[test]
+    fn jointed_foot_follows_the_coulomb_law_on_both_sides_of_the_cone() {
+        for (slope, mu) in [(0.45_f32, 0.5_f32), (0.6, 0.5)] {
+            let g = 9.81;
+            let mut app = app(Vec3::new(g * slope.sin(), -g * slope.cos(), 0.0));
+            ground(&mut app, mu);
+            let [load, ..] = loaded_foot(&mut app, 1000.0, 50.0, mu);
+            for _ in 0..30 {
+                app.update();
+            }
+            let start = speed(&app, load).x;
+            for _ in 0..60 {
+                app.update();
+            }
+            let acceleration = speed(&app, load).x - start;
+            let expected = (g * (slope.sin() - mu * slope.cos())).max(0.0);
+            println!("COULOMB slope={slope} a={acceleration} expected={expected}");
+            assert!((acceleration - expected).abs() < 0.02 * g, "{slope}");
+        }
+    }
+
+    /// A hard joint carries exactly the static load, at large mass ratios.
+    #[test]
+    fn joint_reaction_equals_the_static_load() {
+        for (load_mass, foot_mass) in [(100.0, 100.0), (4000.0, 18.0), (10000.0, 10.0)] {
+            let mut app = app(Vec3::new(0.0, -1.62, 0.0));
+            ground(&mut app, 0.5);
+            let [load, _, joint] = loaded_foot(&mut app, load_mass, foot_mass, 0.5);
+            for _ in 0..300 {
+                app.update();
+            }
+            let mut reaction = 0.0;
+            for _ in 0..60 {
+                app.update();
+                let force = app.world().get::<JointForces>(joint).unwrap().force();
+                reaction += force.length() / 60.0;
+            }
+            let expected = load_mass * 1.62;
+            let depth = deepest(&app);
+            println!(
+                "REACTION {load_mass}:{foot_mass} f={reaction} expected={expected} depth={depth}"
+            );
+            assert!((reaction - expected).abs() < 0.02 * expected);
+            assert!(speed(&app, load).length() < 1e-3);
+            assert!(depth < 0.002, "{depth}");
+        }
+    }
+
+    /// Newton restitution: the whole assembly rebounds, not only the touched body.
+    #[test]
+    fn jointed_assembly_rebounds_with_the_authored_restitution() {
+        for restitution in [0.0_f32, 0.5] {
+            let mut app = app(Vec3::ZERO);
+            app.world_mut().spawn((
+                RigidBody::Static,
+                Collider::cuboid(20.0, 1.0, 20.0),
+                Transform::from_xyz(0.0, -0.5, 0.0),
+                Restitution::new(restitution),
+            ));
+            let load = body(&mut app, 300.0, 300.0, Vec3::new(0.0, 2.0, 0.0));
+            let foot = body(&mut app, 20.0, 20.0, Vec3::new(0.0, 1.0, 0.0));
+            app.world_mut()
+                .entity_mut(foot)
+                .insert((Collider::sphere(0.5), Restitution::new(restitution)));
+            app.world_mut().spawn((
+                FixedJoint::new(load, foot).with_local_anchor1(Vector::new(0.0, -1.0, 0.0)),
+                JointCollisionDisabled,
+            ));
+            for entity in [load, foot] {
+                app.world_mut().get_mut::<LinearVelocity>(entity).unwrap().0 =
+                    Vec3::new(0.0, -2.0, 0.0);
+            }
+            for _ in 0..60 {
+                app.update();
+            }
+            let rebound = speed(&app, load).y;
+            println!("RESTITUTION e={restitution} rebound={rebound}");
+            assert!((rebound - 2.0 * restitution).abs() < 0.1, "{rebound}");
+        }
+    }
+
+    /// A closed, over-constrained loop has redundant rows. They must not blow up.
+    #[test]
+    fn closed_loop_with_redundant_joints_lands_and_rests() {
+        let mut app = app(Vec3::new(0.0, -9.81, 0.0));
+        ground(&mut app, 0.6);
+        let corners = [(-1.0, 1.0), (1.0, 1.0), (1.0, 3.0), (-1.0, 3.0)]
+            .map(|(x, y)| body(&mut app, 10.0, 2.0, Vec3::new(x, y, 0.0)));
+        for corner in &corners[..2] {
+            app.world_mut()
+                .entity_mut(*corner)
+                .insert(Collider::cuboid(0.6, 0.6, 3.0));
+        }
+        for (a, b, half) in [
+            (0, 1, Vec3::X),
+            (1, 2, Vec3::Y),
+            (2, 3, -Vec3::X),
+            (3, 0, -Vec3::Y),
+        ] {
+            app.world_mut().spawn((
+                FixedJoint::new(corners[a], corners[b])
+                    .with_local_anchor1(half)
+                    .with_local_anchor2(-half),
+                JointCollisionDisabled,
+            ));
+        }
+        for _ in 0..300 {
+            app.update();
+        }
+        let side = |a: usize, b: usize| {
+            let at = |i: usize| {
+                app.world()
+                    .get::<Transform>(corners[i])
+                    .unwrap()
+                    .translation
+            };
+            at(a).distance(at(b))
+        };
+        println!(
+            "LOOP sides={:?} v={}",
+            [side(0, 1), side(1, 2)],
+            speed(&app, corners[3])
+        );
+        assert!((side(0, 1) - 2.0).abs() < 1e-3 && (side(1, 2) - 2.0).abs() < 1e-3);
+        assert!(speed(&app, corners[3]).length() < 1e-2);
+    }
+
+    /// A wheel braked by a velocity motor holds a slope, and rolls when released.
+    #[test]
+    fn braked_wheel_holds_a_slope_and_rolls_when_released() {
+        let mut app = app(Vec3::new(0.0, -1.62, 0.2));
+        ground(&mut app, 0.6);
+        let carrier = body(&mut app, 100.0, 100.0, Vec3::new(0.0, 0.5, 0.0));
+        app.world_mut()
+            .entity_mut(carrier)
+            .insert(LockedAxes::ROTATION_LOCKED);
+        let wheel = body(&mut app, 20.0, 2.0, Vec3::new(0.0, 0.5, 0.0));
+        app.world_mut()
+            .entity_mut(wheel)
+            .insert((Collider::sphere(0.5), Friction::new(0.6)));
+        let hinge = app
+            .world_mut()
+            .spawn((
+                RevoluteJoint::new(carrier, wheel)
+                    .with_hinge_axis(Vector::X)
+                    .with_motor(
+                        AngularMotor::new(MotorModel::ForceBased {
+                            stiffness: 0.0,
+                            damping: 1.0e6,
+                        })
+                        .with_target_velocity(0.0)
+                        .with_max_torque(1500.0),
+                    ),
+                JointCollisionDisabled,
+            ))
+            .id();
+        for _ in 0..120 {
+            app.update();
+        }
+        let z = |app: &App| app.world().get::<Transform>(carrier).unwrap().translation.z;
+        let start = z(&app);
+        for _ in 0..600 {
+            app.update();
+        }
+        let held = z(&app) - start;
+        app.world_mut()
+            .get_mut::<RevoluteJoint>(hinge)
+            .unwrap()
+            .motor
+            .enabled = false;
+        let before = z(&app);
+        for _ in 0..180 {
+            app.update();
+        }
+        let rolled = z(&app) - before;
+        // Rolling without slip: a = m g / (m + I / r^2), over three seconds.
+        let expected = 0.5 * (120.0 * 0.2 / (120.0 + 2.0 / 0.25)) * 9.0;
+        println!("BRAKE held_m={held} rolled_m={rolled} expected={expected}");
+        assert!(held.abs() < 0.001, "{held}");
+        assert!((rolled - expected).abs() < 0.03 * expected, "{rolled}");
+    }
+
+    /// A disabled joint transmits nothing (USD `physics:jointEnabled = false`).
+    #[test]
+    fn disabled_joint_does_not_carry_a_contact() {
+        let mut app = app(Vec3::ZERO);
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::cylinder(0.05, 2.0),
+            Transform::from_xyz(0.0, 0.0, -1.0),
+        ));
+        let [chassis, wheel, hinge] = rover(&mut app, Vec3::new(0.0, 0.0, -2.0));
+        app.world_mut().entity_mut(hinge).insert(JointDisabled);
+        for _ in 0..60 {
+            app.update();
+        }
+        assert!((speed(&app, chassis).z + 2.0).abs() < 1e-4);
+        assert!(speed(&app, wheel).z > -0.1);
+    }
+
+    /// A contact on a body held by a moving kinematic anchor follows the anchor.
+    #[test]
+    fn kinematic_anchor_keeps_driving_a_body_in_contact() {
+        let mut app = app(Vec3::new(0.0, -9.81, 0.0));
+        ground(&mut app, 0.5);
+        let anchor = app
+            .world_mut()
+            .spawn((
+                RigidBody::Kinematic,
+                Transform::from_xyz(0.0, 1.0, 0.0),
+                LinearVelocity(Vec3::new(0.5, 0.0, 0.0)),
+            ))
+            .id();
+        let foot = body(&mut app, 20.0, 20.0, Vec3::new(0.0, 0.1, 0.0));
+        app.world_mut()
+            .entity_mut(foot)
+            .insert((Collider::cuboid(1.0, 0.2, 1.0), Friction::new(0.5)));
+        app.world_mut().spawn((
+            FixedJoint::new(anchor, foot).with_local_anchor1(Vector::new(0.0, -0.9, 0.0)),
+            JointCollisionDisabled,
+        ));
+        for _ in 0..120 {
+            app.update();
+        }
+        let at = |body: Entity| app.world().get::<Transform>(body).unwrap().translation;
+        println!("KINEMATIC offset={}", at(foot) - at(anchor));
+        assert!((at(foot) - at(anchor)).distance(Vec3::new(0.0, -0.9, 0.0)) < 1e-3);
+        assert!(at(foot).x > 0.95);
+    }
+
+    /// The same scene gives bit-identical states on every run.
+    #[test]
+    fn repeated_impacts_are_bit_identical() {
+        let run = || {
+            let mut app = app(Vec3::new(0.0, -1.62, 0.0));
+            app.world_mut().spawn((
+                RigidBody::Static,
+                Collider::cylinder(0.05, 2.0),
+                Transform::from_xyz(0.1, 0.0, -1.0),
+            ));
+            app.world_mut().spawn((
+                RigidBody::Static,
+                Collider::cuboid(20.0, 1.0, 20.0),
+                Transform::from_xyz(0.0, -0.97, 0.0),
+            ));
+            let [chassis, wheel, _] = rover(&mut app, Vec3::new(0.1, 0.0, -2.4));
+            (0..240)
+                .map(|_| {
+                    app.update();
+                    [chassis, wheel].map(|body| {
+                        let t = app.world().get::<Transform>(body).unwrap();
+                        (
+                            t.translation.to_array().map(f32::to_bits),
+                            t.rotation.to_array().map(f32::to_bits),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = run();
+        for _ in 0..4 {
+            assert!(first == run(), "the run must not depend on thread timing");
+        }
+    }
+
+    fn finite_and_below(app: &App, bodies: &[Entity], limit: f32) {
+        for body in bodies {
+            let velocity = speed(app, *body);
+            let spin = app.world().get::<AngularVelocity>(*body).unwrap().0;
+            assert!(
+                velocity.is_finite() && spin.is_finite(),
+                "{velocity} {spin}"
+            );
+            assert!(velocity.length() < limit, "{velocity}");
+        }
+    }
+
+    /// Four light legs slide on springs below a 4000 kg hull, like a lander.
+    fn sprung_lander(app: &mut App) -> Vec<Entity> {
+        let hull = body(app, 4000.0, 6000.0, Vec3::new(0.0, 2.5, 0.0));
+        let mut bodies = vec![hull];
+        for (x, z) in [(2.0, 0.0), (-2.0, 0.0), (0.0, 2.0), (0.0, -2.0)] {
+            let leg = body(app, 180.0, 60.0, Vec3::new(x, 0.6, z));
+            app.world_mut()
+                .entity_mut(leg)
+                .insert((Collider::cylinder(0.4, 0.2), Friction::new(0.8)));
+            app.world_mut().spawn((
+                PrismaticJoint::new(hull, leg)
+                    .with_slider_axis(Vector::Y)
+                    .with_local_anchor1(Vector::new(x, -1.9, z))
+                    .with_limits(-0.1, 0.5)
+                    .with_motor(LinearMotor::new(MotorModel::ForceBased {
+                        stiffness: 60000.0,
+                        damping: 8000.0,
+                    })),
+                JointCollisionDisabled,
+            ));
+            bodies.push(leg);
+        }
+        for body in &bodies {
+            app.world_mut().get_mut::<LinearVelocity>(*body).unwrap().0 = Vec3::new(0.2, -1.5, 0.0);
+        }
+        bodies
+    }
+
+    #[test]
+    fn lander_on_sprung_legs_settles() {
+        let mut app = app(Vec3::new(0.0, -1.62, 0.0));
+        ground(&mut app, 0.8);
+        let bodies = sprung_lander(&mut app);
+        for _ in 0..900 {
+            app.update();
+            finite_and_below(&app, &bodies, 5.0);
+        }
+        println!("LANDER v={}", speed(&app, bodies[0]));
+        assert!(speed(&app, bodies[0]).length() < 0.01);
+    }
+
+    /// A hinge and a latch between the same two bodies repeat five rows.
+    #[test]
+    fn latched_hinges_add_no_energy_at_an_impact() {
+        let mut app = app(Vec3::new(0.0, -1.62, 0.0));
+        ground(&mut app, 0.8);
+        let mut bodies = sprung_lander(&mut app);
+        let mut parent = bodies[0];
+        for i in 0..6 {
+            let at = Vec3::new(1.37 + 0.7 * i as f32, 3.1, 1.13);
+            let section = body(&mut app, 15.8, 2.0, at);
+            app.world_mut()
+                .get_mut::<LinearVelocity>(section)
+                .unwrap()
+                .0 = Vec3::new(0.2, -1.5, 0.0);
+            let anchor = if i == 0 {
+                Vector::new(1.02, 0.6, 1.13)
+            } else {
+                Vector::new(0.35, 0.0, 0.0)
+            };
+            let back = Vector::new(-0.35, 0.0, 0.0);
+            app.world_mut().spawn((
+                RevoluteJoint::new(parent, section)
+                    .with_hinge_axis(Vector::Z)
+                    .with_local_anchor1(anchor)
+                    .with_local_anchor2(back),
+                JointCollisionDisabled,
+            ));
+            app.world_mut().spawn((
+                FixedJoint::new(parent, section)
+                    .with_local_anchor1(anchor)
+                    .with_local_anchor2(back),
+                JointCollisionDisabled,
+            ));
+            bodies.push(section);
+            parent = section;
+        }
+        for _ in 0..900 {
+            app.update();
+            finite_and_below(&app, &bodies, 5.0);
+        }
+        println!("LATCHED v={}", speed(&app, bodies[10]));
+    }
+
+    /// Two bodies fixed to the same hull touch each other. The joints leave them no
+    /// relative motion, so the contact must not invent any.
+    #[test]
+    fn contact_inside_a_rigid_mechanism_stays_quiet() {
+        let mut app = app(Vec3::new(0.0, -1.62, 0.0));
+        ground(&mut app, 0.8);
+        let mut bodies = sprung_lander(&mut app);
+        for (y, height) in [(4.0, 0.5), (4.4995, 0.5)] {
+            let part = body(&mut app, 20.0, 2.0, Vec3::new(0.3, y, 0.2));
+            app.world_mut().entity_mut(part).insert((
+                Collider::cuboid(0.5, height, 0.5),
+                Friction::new(0.5),
+                LinearVelocity(Vec3::new(0.2, -1.5, 0.0)),
+            ));
+            app.world_mut().spawn((
+                FixedJoint::new(bodies[0], part).with_local_anchor1(Vector::new(0.3, y - 2.5, 0.2)),
+                JointCollisionDisabled,
+            ));
+            bodies.push(part);
+        }
+        for _ in 0..600 {
+            app.update();
+            finite_and_below(&app, &bodies, 5.0);
+        }
+        println!("RIGID v={}", speed(&app, bodies[5]));
+        assert!(speed(&app, bodies[0]).length() < 0.02);
+    }
+}

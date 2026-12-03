@@ -19,7 +19,7 @@ pub struct FixedJointSolverData {
     #[cfg(feature = "3d")]
     #[reflect(ignore)]
     #[cfg_attr(feature = "serialize", serde(skip))]
-    pub(super) velocity_cache: super::shared::VelocityRowCache,
+    pub(in crate::dynamics::solver::xpbd) velocity_cache: super::shared::VelocityRowCache,
 }
 
 impl XpbdConstraintSolverData for FixedJointSolverData {
@@ -137,8 +137,16 @@ impl XpbdConstraint<2> for FixedJoint {
         dt: f32,
     ) {
         let impulse = super::shared::solve_velocity_rows(bodies, &mut data.velocity_cache);
-        data.point_constraint.total_lagrange -= dt * Vec3::new(impulse[0], impulse[1], impulse[2]);
-        data.angle_constraint.total_lagrange -= dt * Vec3::new(impulse[3], impulse[4], impulse[5]);
+        data.record_velocity_impulse(impulse, dt);
+    }
+}
+
+#[cfg(feature = "3d")]
+impl FixedJointSolverData {
+    /// Adds a hard-row velocity impulse to the reported joint reaction.
+    pub(crate) fn record_velocity_impulse(&mut self, impulse: [f32; 6], dt: f32) {
+        self.point_constraint.total_lagrange -= dt * Vec3::new(impulse[0], impulse[1], impulse[2]);
+        self.angle_constraint.total_lagrange -= dt * Vec3::new(impulse[3], impulse[4], impulse[5]);
     }
 }
 

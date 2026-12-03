@@ -1,6 +1,8 @@
 //! XPBD joint constraints.
 
 mod shared;
+#[cfg(feature = "3d")]
+pub(crate) use shared::VelocityRowCache;
 pub use shared::{FixedAngleConstraintShared, PointConstraintShared};
 
 mod distance;

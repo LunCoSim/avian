@@ -219,11 +219,22 @@ impl ContactConstraint {
         inertia2: &SolverBodyInertia,
         warm_start_coefficient: f32,
     ) {
-        let inv_mass1 = inertia1.effective_inv_mass();
-        let inv_mass2 = inertia2.effective_inv_mass();
-        let inv_angular_inertia1 = inertia1.effective_inv_angular_inertia();
-        let inv_angular_inertia2 = inertia2.effective_inv_angular_inertia();
+        self.warm_start_with(
+            body1,
+            body2,
+            warm_start_coefficient,
+            body_response(inertia1, inertia2),
+        );
+    }
 
+    /// Warm starts the contact with impulses applied through `respond`.
+    pub(crate) fn warm_start_with(
+        &mut self,
+        body1: &mut SolverBody,
+        body2: &mut SolverBody,
+        warm_start_coefficient: f32,
+        mut respond: impl FnMut(&mut SolverBody, &mut SolverBody, Vector, Vector, Vector),
+    ) {
         let tangent_directions = self.tangent_directions();
 
         for point in self.points.iter_mut() {
@@ -249,11 +260,7 @@ impl ContactConstraint {
                 + tangent_impulse.x * tangent_directions[0]
                 + tangent_impulse.y * tangent_directions[1];
 
-            body1.linear_velocity -= p * inv_mass1;
-            body1.angular_velocity -= inv_angular_inertia1 * cross(r1, p);
-
-            body2.linear_velocity += p * inv_mass2;
-            body2.angular_velocity += inv_angular_inertia2 * cross(r2, p);
+            respond(body1, body2, p, r1, r2);
         }
     }
 
@@ -267,11 +274,24 @@ impl ContactConstraint {
         delta_secs: f32,
         max_overlap_solve_speed: f32,
     ) {
-        let inv_mass1 = inertia1.effective_inv_mass();
-        let inv_mass2 = inertia2.effective_inv_mass();
-        let inv_angular_inertia1 = inertia1.effective_inv_angular_inertia();
-        let inv_angular_inertia2 = inertia2.effective_inv_angular_inertia();
+        self.solve_with::<USE_BIAS>(
+            body1,
+            body2,
+            delta_secs,
+            max_overlap_solve_speed,
+            body_response(inertia1, inertia2),
+        );
+    }
 
+    /// Solves the contact with impulses applied through `respond`.
+    pub(crate) fn solve_with<const USE_BIAS: bool>(
+        &mut self,
+        body1: &mut SolverBody,
+        body2: &mut SolverBody,
+        delta_secs: f32,
+        max_overlap_solve_speed: f32,
+        mut respond: impl FnMut(&mut SolverBody, &mut SolverBody, Vector, Vector, Vector),
+    ) {
         let delta_translation = body2.delta_position - body1.delta_position;
 
         // Normal impulses
@@ -302,11 +322,7 @@ impl ContactConstraint {
             let impulse = impulse_magnitude * self.normal;
 
             // Apply the impulse.
-            body1.linear_velocity -= impulse * inv_mass1;
-            body1.angular_velocity -= inv_angular_inertia1 * cross(r1, impulse);
-
-            body2.linear_velocity += impulse * inv_mass2;
-            body2.angular_velocity += inv_angular_inertia2 * cross(r2, impulse);
+            respond(body1, body2, impulse, r1, r2);
         }
 
         // Friction impulses, only during the relaxation stage.
@@ -339,11 +355,7 @@ impl ContactConstraint {
                 );
 
                 // Apply the impulse.
-                body1.linear_velocity -= impulse * inv_mass1;
-                body1.angular_velocity -= inv_angular_inertia1 * cross(r1, impulse);
-
-                body2.linear_velocity += impulse * inv_mass2;
-                body2.angular_velocity += inv_angular_inertia2 * cross(r2, impulse);
+                respond(body1, body2, impulse, r1, r2);
             }
         }
     }
@@ -358,11 +370,17 @@ impl ContactConstraint {
         inertia2: &SolverBodyInertia,
         threshold: f32,
     ) {
-        let inv_mass1 = inertia1.effective_inv_mass();
-        let inv_mass2 = inertia2.effective_inv_mass();
-        let inv_angular_inertia1 = inertia1.effective_inv_angular_inertia();
-        let inv_angular_inertia2 = inertia2.effective_inv_angular_inertia();
+        self.apply_restitution_with(body1, body2, threshold, body_response(inertia1, inertia2));
+    }
 
+    /// Applies restitution with impulses applied through `respond`.
+    pub(crate) fn apply_restitution_with(
+        &mut self,
+        body1: &mut SolverBody,
+        body2: &mut SolverBody,
+        threshold: f32,
+        mut respond: impl FnMut(&mut SolverBody, &mut SolverBody, Vector, Vector, Vector),
+    ) {
         for point in self.points.iter_mut() {
             // Skip restitution for speeds below the threshold.
             // We also skip contacts that don't apply an impulse to account for speculative contacts.
@@ -393,11 +411,7 @@ impl ContactConstraint {
             // Apply the impulse.
             let impulse = impulse * self.normal;
 
-            body1.linear_velocity -= impulse * inv_mass1;
-            body1.angular_velocity -= inv_angular_inertia1 * cross(r1, impulse);
-
-            body2.linear_velocity += impulse * inv_mass2;
-            body2.angular_velocity += inv_angular_inertia2 * cross(r2, impulse);
+            respond(body1, body2, impulse, r1, r2);
         }
     }
 
@@ -413,6 +427,25 @@ impl ContactConstraint {
             // Note: The order is flipped here so that we use `-normal`.
             [self.tangent1, self.tangent1.cross(self.normal)]
         }
+    }
+}
+
+/// Applies an impulse to the two contact bodies alone.
+#[inline(always)]
+fn body_response(
+    inertia1: &SolverBodyInertia,
+    inertia2: &SolverBodyInertia,
+) -> impl Fn(&mut SolverBody, &mut SolverBody, Vector, Vector, Vector) + use<> {
+    let inv_mass1 = inertia1.effective_inv_mass();
+    let inv_mass2 = inertia2.effective_inv_mass();
+    let inv_angular_inertia1 = inertia1.effective_inv_angular_inertia();
+    let inv_angular_inertia2 = inertia2.effective_inv_angular_inertia();
+    move |body1, body2, impulse, r1, r2| {
+        body1.linear_velocity -= impulse * inv_mass1;
+        body1.angular_velocity -= inv_angular_inertia1 * cross(r1, impulse);
+
+        body2.linear_velocity += impulse * inv_mass2;
+        body2.angular_velocity += inv_angular_inertia2 * cross(r2, impulse);
     }
 }
 

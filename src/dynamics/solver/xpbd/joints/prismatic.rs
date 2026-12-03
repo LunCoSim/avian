@@ -25,7 +25,7 @@ pub struct PrismaticJointSolverData {
     #[cfg(feature = "3d")]
     #[reflect(ignore)]
     #[cfg_attr(feature = "serialize", serde(skip))]
-    pub(super) velocity_cache: super::shared::VelocityRowCache,
+    pub(in crate::dynamics::solver::xpbd) velocity_cache: super::shared::VelocityRowCache,
 }
 
 impl XpbdConstraintSolverData for PrismaticJointSolverData {
@@ -150,10 +150,23 @@ impl XpbdConstraint<2> for PrismaticJoint {
         dt: f32,
     ) {
         let impulse = super::shared::solve_velocity_rows(bodies, &mut data.velocity_cache);
-        let tangent = data.velocity_cache.gradients[0][1];
-        let bitangent = data.velocity_cache.gradients[1][1];
-        data.total_position_lagrange -= dt * (tangent * impulse[0] + bitangent * impulse[1]);
-        data.angle_constraint.total_lagrange -= dt * Vec3::new(impulse[3], impulse[4], impulse[5]);
+        let gradients = data.velocity_cache.gradients;
+        data.record_velocity_impulse(&gradients, impulse, dt);
+    }
+}
+
+#[cfg(feature = "3d")]
+impl PrismaticJointSolverData {
+    /// Adds a hard-row velocity impulse to the reported joint reaction.
+    pub(crate) fn record_velocity_impulse(
+        &mut self,
+        gradients: &[[Vec3; 4]; 6],
+        impulse: [f32; 6],
+        dt: f32,
+    ) {
+        self.total_position_lagrange -=
+            dt * (gradients[0][1] * impulse[0] + gradients[1][1] * impulse[1]);
+        self.angle_constraint.total_lagrange -= dt * Vec3::new(impulse[3], impulse[4], impulse[5]);
     }
 }
 

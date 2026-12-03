@@ -166,6 +166,9 @@ bitflags::bitflags! {
         /// Set during the continuous collision stage if the body's motion was stopped
         /// at a time of impact. Transient.
         const HAD_TIME_OF_IMPACT = 1 << 10;
+        /// Set during a physics step if the body is movable and held by hard joints, so
+        /// contacts on it are solved against the response of its mechanism. Transient.
+        const ARTICULATED = 1 << 11;
     }
 }
 

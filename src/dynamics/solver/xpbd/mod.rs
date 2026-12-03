@@ -293,6 +293,8 @@
 //! where `q_i` is the [rotation](Rotation) of body `i` and `r_i` is a vector pointing from the body's center of mass to some
 //! attachment position.
 
+#[cfg(feature = "3d")]
+mod articulated;
 mod plugin;
 pub use plugin::{
     JointVelocitySolverConfig, XpbdSolverPlugin, XpbdSolverSystems, XpbdVelocityProjection,

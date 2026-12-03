@@ -14,7 +14,8 @@ use crate::{
             schedule::SubstepSolverSystems,
             softness_parameters::{SoftnessCoefficients, SoftnessParameters},
             solver_body::{
-                SolverBodies, SolverBodiesAccess, SolverBody, SolverBodyIndex, SolverBodyInertia,
+                SolverBodies, SolverBodiesAccess, SolverBody, SolverBodyFlags, SolverBodyIndex,
+                SolverBodyInertia,
             },
         },
     },
@@ -677,6 +678,7 @@ fn prepare_contact_constraints(
         //       Then the inner loop could be parallelized too.
         // TODO: Box2D uses an arena allocator for constraints. Might be worth looking into?
         color.contact_constraints.clear();
+        color.articulated_constraints.clear();
     }
 
     // Get colors with at least one active manifold handle.
@@ -749,7 +751,19 @@ fn prepare_contact_constraints(
             );
 
             if !constraint.points.is_empty() {
-                color.contact_constraints.push(constraint);
+                // Each constraint has one owner for the whole step.
+                let articulated = |index: SolverBodyIndex| {
+                    solver_bodies
+                        .get(index)
+                        .is_some_and(|body| body.flags.contains(SolverBodyFlags::ARTICULATED))
+                };
+                if (constraint.relative_dominance <= 0 && articulated(index1))
+                    || (constraint.relative_dominance >= 0 && articulated(index2))
+                {
+                    color.articulated_constraints.push(constraint);
+                } else {
+                    color.contact_constraints.push(constraint);
+                }
             }
         }
     });
@@ -758,14 +772,14 @@ fn prepare_contact_constraints(
     diagnostics.contact_constraint_count = constraint_graph
         .colors
         .iter()
-        .map(|color| color.contact_constraints.len())
+        .map(|color| color.contact_constraints.len() + color.articulated_constraints.len())
         .sum::<usize>() as u32;
 }
 
 /// Warm starts the solver by applying the impulses from the previous frame or substep.
 ///
 /// See [`SubstepSolverSystems::WarmStart`] for more information.
-fn warm_start(
+pub(super) fn warm_start(
     mut solver_bodies: ResMut<SolverBodies>,
     mut constraint_graph: ResMut<ConstraintGraph>,
     solver_config: Res<SolverConfig>,
@@ -851,7 +865,7 @@ fn warm_start_internal(
 /// See [`SubstepSolverSystems::SolveConstraints`] and [`SubstepSolverSystems::Relax`] for more information.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
-fn solve_contacts<const USE_BIAS: bool>(
+pub(super) fn solve_contacts<const USE_BIAS: bool>(
     mut solver_bodies: ResMut<SolverBodies>,
     mut constraint_graph: ResMut<ConstraintGraph>,
     solver_config: Res<SolverConfig>,
@@ -951,6 +965,8 @@ impl<'a> ContactColorSelection<'a> {
 /// retained references are still the original solver rows.
 #[cfg(all(feature = "3d", feature = "xpbd_joints"))]
 pub(crate) struct ContactSolveSelection<'a> {
+    /// Rows owned by the articulated solve, in color order.
+    pub(crate) articulated: Vec<&'a mut ContactConstraint>,
     colors: smallvec::SmallVec<
         [ContactColorSelection<'a>; crate::dynamics::solver::constraint_graph::GRAPH_COLOR_COUNT],
     >,
@@ -962,12 +978,18 @@ impl<'a> ContactSolveSelection<'a> {
         graph: &'a mut ConstraintGraph,
         accept: impl Fn(&ContactConstraint) -> bool,
     ) -> Self {
+        let mut articulated = Vec::new();
+        let colors = graph
+            .colors
+            .iter_mut()
+            .map(|color| {
+                articulated.extend(&mut color.articulated_constraints);
+                ContactColorSelection::select(&mut color.contact_constraints, &accept)
+            })
+            .collect();
         Self {
-            colors: graph
-                .colors
-                .iter_mut()
-                .map(|color| ContactColorSelection::select(&mut color.contact_constraints, &accept))
-                .collect(),
+            articulated,
+            colors,
         }
     }
 
@@ -1068,7 +1090,7 @@ fn solve_contacts_internal<const USE_BIAS: bool>(
 /// to apply restitution for multiple contact points more evenly.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
-fn solve_restitution(
+pub(super) fn solve_restitution(
     mut solver_bodies: ResMut<SolverBodies>,
     mut constraint_graph: ResMut<ConstraintGraph>,
     solver_config: Res<SolverConfig>,
@@ -1176,7 +1198,11 @@ fn store_contact_impulses(
     let start = crate::utils::Instant::now();
 
     for color in constraint_graph.colors.iter_mut() {
-        for constraint in &mut color.contact_constraints {
+        for constraint in color
+            .contact_constraints
+            .iter()
+            .chain(&color.articulated_constraints)
+        {
             let Some(manifold) = contact_graph.get_manifold_mut(ContactManifoldHandle {
                 contact_id: constraint.contact_id,
                 manifold_index: constraint.manifold_index,

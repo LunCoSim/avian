@@ -92,6 +92,10 @@ pub struct GraphColor {
     pub manifold_handles: Vec<ContactManifoldHandle>,
     /// The contact constraints in this color.
     pub contact_constraints: Vec<ContactConstraint>,
+    /// The contact constraints in this color that act on a body held by hard joints.
+    /// They are solved serially against the response of the whole mechanism, so they
+    /// are never part of [`contact_constraints`](Self::contact_constraints).
+    pub articulated_constraints: Vec<ContactConstraint>,
     // TODO: Joints
 }
 
@@ -179,6 +183,7 @@ impl ConstraintGraph {
                 // TODO: What's a good initial capacity for contacts and constraints?
                 manifold_handles: Vec::with_capacity(bit_capacity),
                 contact_constraints: Vec::with_capacity(bit_capacity),
+                articulated_constraints: Vec::new(),
             });
         }
 
@@ -359,6 +364,7 @@ impl ConstraintGraph {
             color.body_set.clear();
             color.manifold_handles.clear();
             color.contact_constraints.clear();
+            color.articulated_constraints.clear();
         }
         self.contact_handles.clear();
     }

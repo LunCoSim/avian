@@ -1191,6 +1191,7 @@ mod tests {
             TransformPlugin,
             PhysicsPlugins::default(),
             bevy::asset::AssetPlugin::default(),
+            bevy::mesh::MeshPlugin,
         ));
         app.finish();
         let collider = app

@@ -24,6 +24,7 @@ impl Plugin for XpbdSolverPlugin {
         {
             app.init_resource::<JointVelocitySolverConfig>()
                 .register_type::<JointVelocitySolverConfig>();
+            super::articulated::install(app);
             app.add_systems(
                 SubstepSchedule,
                 relax_joint_contact_velocities
@@ -119,7 +120,7 @@ pub struct JointVelocitySolverConfig {
 impl Default for JointVelocitySolverConfig {
     fn default() -> Self {
         Self {
-            iterations: core::num::NonZeroU8::new(16).unwrap(),
+            iterations: core::num::NonZeroU8::new(8).unwrap(),
         }
     }
 }
@@ -171,6 +172,7 @@ fn relax_joint_contact_velocities(
         (Without<RigidBody>, Without<JointDisabled>),
     >,
     mut graph: ResMut<crate::dynamics::solver::constraint_graph::ConstraintGraph>,
+    mut articulated: ResMut<super::articulated::ArticulatedContacts>,
     islands: Res<crate::dynamics::solver::islands::PhysicsIslands>,
     body_islands: Query<&crate::dynamics::solver::islands::BodyIslandNode>,
     config: Res<crate::dynamics::solver::SolverConfig>,
@@ -225,6 +227,7 @@ fn relax_joint_contact_velocities(
         dt,
         JointSolverPhase::PrepareVelocities,
     );
+    articulated.settle_drives(hinges.iter_mut().map(|(_, data, _)| &mut **data));
     apply_xpbd_joint_pass::<FixedJoint>(
         &mut solver_bodies,
         &mut fixed,
@@ -255,6 +258,14 @@ fn relax_joint_contact_velocities(
     diagnostics.relax_velocities += selection_started.elapsed();
     for _ in 0..iterations.iterations.get() {
         let start = crate::utils::Instant::now();
+        articulated.relax(
+            &mut solver_bodies,
+            &mut contacts.articulated,
+            &config,
+            length_unit.0,
+            dt,
+        );
+        articulated.settle_drives(hinges.iter_mut().map(|(_, data, _)| &mut **data));
         contacts.solve::<false>(&mut solver_bodies, &config, length_unit.0, dt);
         diagnostics.relax_velocities += start.elapsed();
         apply_xpbd_joint_pass::<FixedJoint>(

@@ -19,11 +19,16 @@ pub struct RevoluteJointSolverData {
     #[cfg(feature = "3d")]
     #[reflect(ignore)]
     #[cfg_attr(feature = "serialize", serde(skip))]
-    pub(super) velocity_cache: super::shared::VelocityRowCache,
+    pub(in crate::dynamics::solver::xpbd) velocity_cache: super::shared::VelocityRowCache,
     #[cfg(feature = "3d")]
     #[reflect(ignore)]
     #[cfg_attr(feature = "serialize", serde(skip))]
     pub(super) velocity_motor_impulse: f64,
+    /// Where contact passes accumulate the impulse of this joint's velocity drive.
+    #[cfg(feature = "3d")]
+    #[reflect(ignore)]
+    #[cfg_attr(feature = "serialize", serde(skip))]
+    pub(in crate::dynamics::solver::xpbd) drive_slot: Option<usize>,
     pub(super) point_constraint: PointConstraintShared,
     #[cfg(feature = "2d")]
     pub(super) rotation_difference: f32,
@@ -224,11 +229,24 @@ impl XpbdConstraint<2> for RevoluteJoint {
         dt: f32,
     ) {
         let impulse = super::shared::solve_velocity_rows(bodies, &mut data.velocity_cache);
-        data.total_motor_lagrange -= dt * data.velocity_cache.gradients[5][3] * impulse[5];
-        data.point_constraint.total_lagrange -= dt * Vec3::new(impulse[0], impulse[1], impulse[2]);
-        data.total_align_lagrange -= dt
-            * (data.velocity_cache.gradients[3][3] * impulse[3]
-                + data.velocity_cache.gradients[4][3] * impulse[4]);
+        let gradients = data.velocity_cache.gradients;
+        data.record_velocity_impulse(&gradients, impulse, dt);
+    }
+}
+
+#[cfg(feature = "3d")]
+impl RevoluteJointSolverData {
+    /// Adds a hard-row and motor velocity impulse to the reported joint reaction.
+    pub(crate) fn record_velocity_impulse(
+        &mut self,
+        gradients: &[[Vec3; 4]; 6],
+        impulse: [f32; 6],
+        dt: f32,
+    ) {
+        self.total_motor_lagrange -= dt * gradients[5][3] * impulse[5];
+        self.point_constraint.total_lagrange -= dt * Vec3::new(impulse[0], impulse[1], impulse[2]);
+        self.total_align_lagrange -=
+            dt * (gradients[3][3] * impulse[3] + gradients[4][3] * impulse[4]);
     }
 }
 

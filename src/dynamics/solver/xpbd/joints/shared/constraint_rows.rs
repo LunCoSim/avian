@@ -323,24 +323,40 @@ impl MobileMassFactor {
             rank,
         }
     }
+    /// Solve for the mobile rows. The rank is fixed at compile time in each
+    /// branch so the triangular solves can unroll. Every branch performs the same
+    /// operations in the same order as a loop over the runtime rank.
     fn solve(&self, rhs: [f64; 6]) -> [f64; 6] {
+        match self.rank {
+            0 => [0.0; 6],
+            1 => self.solve_rank::<1>(rhs),
+            2 => self.solve_rank::<2>(rhs),
+            3 => self.solve_rank::<3>(rhs),
+            4 => self.solve_rank::<4>(rhs),
+            5 => self.solve_rank::<5>(rhs),
+            _ => self.solve_rank::<6>(rhs),
+        }
+    }
+
+    #[inline(always)]
+    fn solve_rank<const RANK: usize>(&self, rhs: [f64; 6]) -> [f64; 6] {
         let mut value = [0.0; 6];
-        for row in 0..self.rank {
+        for row in 0..RANK {
             value[row] = rhs[self.order[row]]
                 - (0..row)
                     .map(|col| self.matrix[row][col] * value[col])
                     .sum::<f64>();
         }
-        for (row, value) in value.iter_mut().enumerate().take(self.rank) {
+        for (row, value) in value.iter_mut().enumerate().take(RANK) {
             *value /= self.matrix[row][row];
         }
-        for row in (0..self.rank).rev() {
-            value[row] -= (row + 1..self.rank)
+        for row in (0..RANK).rev() {
+            value[row] -= (row + 1..RANK)
                 .map(|col| self.matrix[col][row] * value[col])
                 .sum::<f64>();
         }
         let mut result = [0.0; 6];
-        for row in 0..self.rank {
+        for row in 0..RANK {
             result[self.order[row]] = value[row];
         }
         result
@@ -368,7 +384,7 @@ struct VelocityMotor {
 
 #[cfg(all(test, feature = "3d"))]
 mod tests {
-    use super::solve_mobile_rows;
+    use super::{MobileMassFactor, solve_mobile_rows};
 
     #[test]
     fn block_solves_mobile_rows_without_actuating_locked_directions() {
@@ -389,5 +405,52 @@ mod tests {
         let result = solve_mobile_rows(dependent, [6.0; 6]);
         assert!(result.into_iter().all(f64::is_finite));
         assert!((result.into_iter().sum::<f64>() - 6.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fixed_rank_solves_match_the_runtime_rank_loops_bit_for_bit() {
+        fn runtime_rank(factor: &MobileMassFactor, rhs: [f64; 6]) -> [f64; 6] {
+            let mut value = [0.0; 6];
+            for row in 0..factor.rank {
+                value[row] = rhs[factor.order[row]]
+                    - (0..row)
+                        .map(|col| factor.matrix[row][col] * value[col])
+                        .sum::<f64>();
+            }
+            for row in 0..factor.rank {
+                value[row] /= factor.matrix[row][row];
+            }
+            for row in (0..factor.rank).rev() {
+                value[row] -= (row + 1..factor.rank)
+                    .map(|col| factor.matrix[col][row] * value[col])
+                    .sum::<f64>();
+            }
+            let mut result = [0.0; 6];
+            for row in 0..factor.rank {
+                result[factor.order[row]] = value[row];
+            }
+            result
+        }
+        for mobile in 0..=6 {
+            let basis: [[f64; 6]; 6] = core::array::from_fn(|row| {
+                core::array::from_fn(|col| ((row * 7 + col * 13) % 11) as f64 / 7.0 - 0.6)
+            });
+            let matrix = core::array::from_fn(|row| {
+                core::array::from_fn(|col| {
+                    if row >= mobile || col >= mobile {
+                        return 0.0;
+                    }
+                    let coupling: f64 = (0..6).map(|k| basis[row][k] * basis[col][k]).sum();
+                    coupling + if row == col { 1.0 } else { 0.0 }
+                })
+            });
+            let factor = MobileMassFactor::new(matrix);
+            assert_eq!(factor.rank, mobile);
+            let rhs = [0.3, -1.7, 2.9, -0.0, 5.1, -4.4];
+            assert_eq!(
+                factor.solve(rhs).map(f64::to_bits),
+                runtime_rank(&factor, rhs).map(f64::to_bits),
+            );
+        }
     }
 }

@@ -29,6 +29,13 @@ pub struct ContactNormalPart {
 
     /// The softness parameters used for tuning contact response.
     pub softness: SoftnessCoefficients,
+
+    /// The largest total normal impulse this point may apply in one step.
+    ///
+    /// Infinite by default. A finite cap bounds what a contact can do to the bodies,
+    /// like PhysX's `maxContactImpulse`: an impact beyond it leaves the bodies
+    /// overlapping instead of producing an unbounded velocity.
+    pub max_impulse: f32,
 }
 
 impl ContactNormalPart {
@@ -106,6 +113,7 @@ impl ContactNormalPart {
             total_impulse: 0.0,
             effective_mass: k.recip_or_zero(),
             softness,
+            max_impulse: f32::INFINITY,
         }
     }
 
@@ -152,8 +160,9 @@ impl ContactNormalPart {
             -self.effective_mass * normal_speed
         };
 
-        // Clamp the accumulated impulse.
-        let new_impulse = (self.impulse + impulse).max(0.0);
+        // Clamp the accumulated impulse, and keep the step's total within the cap.
+        let room = (self.max_impulse - self.total_impulse).max(0.0);
+        let new_impulse = (self.impulse + impulse).max(0.0).min(self.impulse + room);
         impulse = new_impulse - self.impulse;
         self.impulse = new_impulse;
         self.total_impulse += impulse;
@@ -168,6 +177,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_capped_point_applies_no_more_than_its_cap_in_a_step() {
+        let mut part = ContactNormalPart {
+            impulse: 0.0,
+            total_impulse: 0.0,
+            effective_mass: 100.0,
+            softness: SoftnessCoefficients {
+                bias: 0.0,
+                mass_scale: 1.0,
+                impulse_scale: 0.0,
+            },
+            max_impulse: 50.0,
+        };
+        // Stopping 100 kg from 3 m/s would take 300 N s.
+        let first =
+            part.solve_impulse::<false>(-0.01, Vector::NEG_Y * 3.0, Vector::Y, 4.0, 1.0 / 480.0);
+        let second =
+            part.solve_impulse::<false>(-0.01, Vector::NEG_Y * 2.5, Vector::Y, 4.0, 1.0 / 480.0);
+        assert_eq!(first, 50.0);
+        assert_eq!(second, 0.0);
+        assert_eq!(part.total_impulse, 50.0);
+    }
+
+    #[test]
     fn reaction_counts_applied_increments_once() {
         let mut part = ContactNormalPart {
             impulse: 0.0,
@@ -178,6 +210,7 @@ mod tests {
                 mass_scale: 1.0,
                 impulse_scale: 0.0,
             },
+            max_impulse: f32::INFINITY,
         };
         let mut relative = -3.0;
         let mut applied = 0.0;

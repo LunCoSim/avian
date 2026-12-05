@@ -15,7 +15,11 @@
 //! the response. Its impulses count against the drive's budget for the substep, and
 //! the joint pass that follows every contact pass enforces the limit.
 //!
-//! Position drives, joint limits, compliant rows, and spherical and distance joints
+//! A slider stop the bodies are pressed against at the start of the step is a hard
+//! row of the response, so a leg that has bottomed out carries its hull into the
+//! contact. The stop's own pass keeps it one-sided.
+//!
+//! Position drives, hinge limits, compliant rows, and spherical and distance joints
 //! are not part of the response. Their existing passes still own them.
 
 use super::joints::VelocityRowCache;

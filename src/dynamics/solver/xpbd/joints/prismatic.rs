@@ -115,7 +115,7 @@ impl XpbdConstraint<2> for PrismaticJoint {
         bodies: [&SolverBody; 2],
         inertias: [&SolverBodyInertia; 2],
         data: &mut PrismaticJointSolverData,
-        _dt: f32,
+        dt: f32,
     ) {
         let [a, b] = bodies;
         let r1 = a.delta_rotation * data.world_r1;
@@ -139,7 +139,45 @@ impl XpbdConstraint<2> for PrismaticJoint {
                 rows[i + 3].angular2 = n;
             }
         }
+        // A stop the slider is pressed against is a row of the joint, so whatever
+        // pushes one body feels the other through it. It may only push.
+        let stop = self
+            .limits
+            .filter(|_| self.limit_compliance == 0.0)
+            .and_then(|limits| {
+                let (linear1, linear2) = (-axis, axis);
+                let (angular1, angular2) = (axis.cross(r1 + separation), r2.cross(axis));
+                let speed = linear1.dot(a.linear_velocity)
+                    + linear2.dot(b.linear_velocity)
+                    + angular1.dot(a.angular_velocity)
+                    + angular2.dot(b.angular_velocity);
+                let slide = separation.dot(axis);
+                let (lower, upper) = (slide - limits.min, limits.max - slide);
+                let engaged = if lower <= STOP_ENGAGEMENT && speed <= 0.0 {
+                    Some((1.0, lower))
+                } else if upper <= STOP_ENGAGEMENT && speed >= 0.0 {
+                    Some((-1.0, upper))
+                } else {
+                    None
+                };
+                if engaged.is_some() {
+                    rows[2].linear1 = linear1;
+                    rows[2].linear2 = linear2;
+                    rows[2].angular1 = angular1;
+                    rows[2].angular2 = angular2;
+                }
+                engaged
+            });
         super::shared::prepare_velocity_rows(inertias, &rows, &mut data.velocity_cache);
+        if let Some((sign, gap)) = stop {
+            super::shared::prepare_velocity_stop(
+                &mut data.velocity_cache,
+                2,
+                sign,
+                f64::from(gap),
+                dt,
+            );
+        }
     }
     #[cfg(feature = "3d")]
     fn project_velocities(
@@ -251,6 +289,11 @@ impl PrismaticJoint {
         );
     }
 }
+
+/// How close to a stop, in metres, a slider must be for the stop to take part in
+/// the velocity solve. Closer stops are reached within the next substep.
+#[cfg(feature = "3d")]
+const STOP_ENGAGEMENT: f32 = 1.0e-3;
 
 #[cfg(feature = "3d")]
 impl PrismaticJoint {

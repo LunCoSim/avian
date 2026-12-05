@@ -238,7 +238,8 @@ impl ContactConstraint {
         let tangent_directions = self.tangent_directions();
 
         for point in self.points.iter_mut() {
-            point.normal_part.impulse *= warm_start_coefficient;
+            point.normal_part.impulse = (point.normal_part.impulse * warm_start_coefficient)
+                .min((point.normal_part.max_impulse - point.normal_part.total_impulse).max(0.0));
             point.normal_part.total_impulse += point.normal_part.impulse;
             if let Some(tangent) = &mut point.tangent_part {
                 tangent.impulse *= warm_start_coefficient;
@@ -400,8 +401,11 @@ impl ContactConstraint {
             let mut impulse = -point.normal_part.effective_mass
                 * (normal_speed + self.restitution * point.normal_speed);
 
-            // Clamp the accumulated impulse.
-            let new_impulse = (point.normal_part.impulse + impulse).max(0.0);
+            // Clamp the accumulated impulse, and keep the step's total within the cap.
+            let room = (point.normal_part.max_impulse - point.normal_part.total_impulse).max(0.0);
+            let new_impulse = (point.normal_part.impulse + impulse)
+                .max(0.0)
+                .min(point.normal_part.impulse + room);
             impulse = new_impulse - point.normal_part.impulse;
             point.normal_part.impulse = new_impulse;
 

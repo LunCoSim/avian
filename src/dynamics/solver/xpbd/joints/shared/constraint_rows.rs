@@ -137,6 +137,7 @@ pub(crate) fn prepare_velocity_rows(
     let aa = ia.effective_inv_angular_inertia();
     let ab = ib.effective_inv_angular_inertia();
     cache.motor = None;
+    cache.stop = None;
     cache.gradients = core::array::from_fn(|i| {
         [
             rows[i].linear1,
@@ -243,7 +244,15 @@ pub(crate) fn solve_velocity_rows(
     if let Some(motor) = &cache.motor {
         rhs[5] += motor.target - motor.softness * motor.accumulated;
     }
+    if let Some(stop) = &cache.stop {
+        rhs[stop.row] += stop.bias;
+    }
     let mut result = cache.factor.solve(rhs);
+    if let Some(stop) = cache.stop.filter(|stop| result[stop.row] * stop.sign < 0.0) {
+        // The stop would pull the bodies together: it is not engaged in this pass.
+        result = stop.free_factor.solve(rhs);
+        result[stop.row] = 0.0;
+    }
     if let Some(motor) = &mut cache.motor {
         let bounded = result[5].clamp(
             -motor.cap - motor.accumulated,
@@ -371,6 +380,7 @@ pub(crate) struct VelocityRowCache {
     factor: MobileMassFactor,
     mass: [[f64; 6]; 6],
     motor: Option<VelocityMotor>,
+    stop: Option<VelocityStop>,
 }
 
 impl VelocityRowCache {
@@ -392,6 +402,40 @@ impl VelocityRowCache {
             motor.accumulated += f64::from(impulse);
         }
     }
+}
+
+/// A joint stop the bodies are pressed against: a row that may only push.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct VelocityStop {
+    row: usize,
+    /// `1` when the stop's impulse must be positive, `-1` when negative.
+    sign: f64,
+    /// Closing speed the remaining gap still allows, as a row velocity.
+    bias: f64,
+    /// Factor without the stop row, for a pass in which the stop would pull.
+    free_factor: MobileMassFactor,
+}
+
+/// Make `row` of the prepared rows a one-sided stop. `sign` is the direction its
+/// impulse may take; `gap` is how far the joint still is from the stop.
+pub(crate) fn prepare_velocity_stop(
+    cache: &mut VelocityRowCache,
+    row: usize,
+    sign: f64,
+    gap: f64,
+    dt: f32,
+) {
+    let mut free = cache.mass;
+    for i in 0..6 {
+        free[i][row] = 0.0;
+        free[row][i] = 0.0;
+    }
+    cache.stop = Some(VelocityStop {
+        row,
+        sign,
+        bias: -sign * gap.max(0.0) / f64::from(dt).max(f64::MIN_POSITIVE),
+        free_factor: MobileMassFactor::new(free),
+    });
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

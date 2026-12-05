@@ -1997,6 +1997,109 @@ mod articulated_contacts {
         assert!(speed(&app, bodies[0]).length() < 0.01);
     }
 
+    /// Griffin's touchdown: a 4000 kg hull on four 180 kg sprung legs with a 50 mm
+    /// stroke lands at 7.4 m/s. The stroke bottoms out within a tick, after which
+    /// each leg's ground contact must stop the hull through the stop, not the leg alone.
+    #[test]
+    fn a_bottomed_leg_stops_its_hull_at_the_surface() {
+        let mut app = app(Vec3::new(0.0, -1.62, 0.0));
+        ground(&mut app, 0.8);
+        let hull = body(&mut app, 4000.0, 6000.0, Vec3::new(0.0, 2.5, 0.0));
+        let mut legs = Vec::new();
+        for (x, z) in [(2.0, 0.0), (-2.0, 0.0), (0.0, 2.0), (0.0, -2.0)] {
+            let leg = body(&mut app, 180.0, 60.0, Vec3::new(x, 0.62, z));
+            app.world_mut()
+                .entity_mut(leg)
+                .insert((Collider::cylinder(0.4, 0.2), Friction::new(0.8)));
+            app.world_mut().spawn((
+                PrismaticJoint::new(hull, leg)
+                    .with_slider_axis(Vector::Y)
+                    .with_local_anchor1(Vector::new(x, -1.88, z))
+                    .with_limits(-0.05, 0.02)
+                    .with_motor(
+                        LinearMotor::new(MotorModel::ForceBased {
+                            stiffness: 85000.0,
+                            damping: 19000.0,
+                        })
+                        .with_max_force(12000.0),
+                    ),
+                JointCollisionDisabled,
+            ));
+            legs.push(leg);
+        }
+        let mut bodies = legs.clone();
+        bodies.push(hull);
+        for body in &bodies {
+            // LunCoSim gives every moving body bounded speculative contacts.
+            app.world_mut()
+                .entity_mut(*body)
+                .insert(SpeculativeCcd::new(1.0));
+            app.world_mut().get_mut::<LinearVelocity>(*body).unwrap().0 = Vec3::new(0.0, -7.4, 0.0);
+        }
+        let mut deepest = 0.0_f64;
+        for _ in 0..240 {
+            app.update();
+            finite_and_below(&app, &bodies, 10.0);
+            for leg in &legs {
+                // The foot is 0.2 m tall, so its sole is 0.1 m below its centre.
+                let sole = app.world().get::<Position>(*leg).unwrap().y - 0.1;
+                deepest = deepest.max(-(sole as f64));
+            }
+        }
+        println!(
+            "BOTTOMED deepest={:.1} mm v={}",
+            deepest * 1000.0,
+            speed(&app, hull)
+        );
+        assert!(speed(&app, hull).length() < 0.05);
+        // A discrete solver stops a body within one substep of its travel: 7.5 m/s
+        // over 1/480 s. Without the stop in the response the legs sank 60 mm.
+        let substep_travel = 7.5 / 480.0;
+        assert!(
+            deepest < substep_travel,
+            "a leg sank {:.1} mm",
+            deepest * 1000.0
+        );
+    }
+
+    /// A contact capped at 0.5 N s per step cannot stop a 1 kg body at 5 m/s at once.
+    #[test]
+    fn a_capped_contact_lets_a_fast_body_in() {
+        use crate::dynamics::solver::{constraint_graph::ConstraintGraph, schedule::SolverSystems};
+        fn cap(mut graph: ResMut<ConstraintGraph>) {
+            for color in graph.colors.iter_mut() {
+                for constraint in color
+                    .contact_constraints
+                    .iter_mut()
+                    .chain(color.articulated_constraints.iter_mut())
+                {
+                    for point in &mut constraint.points {
+                        point.normal_part.max_impulse = 0.5;
+                    }
+                }
+            }
+        }
+        let mut app = app(Vec3::ZERO);
+        app.add_systems(
+            PhysicsSchedule,
+            cap.after(SolverSystems::PrepareContactConstraints)
+                .before(SolverSystems::PreSubstep),
+        );
+        ground(&mut app, 0.5);
+        let ball = body(&mut app, 1.0, 0.004, Vec3::new(0.0, 0.5, 0.0));
+        app.world_mut()
+            .entity_mut(ball)
+            .insert(Collider::sphere(0.1));
+        app.world_mut().get_mut::<LinearVelocity>(ball).unwrap().0 = Vec3::new(0.0, -5.0, 0.0);
+        let mut lowest = f64::MAX;
+        for _ in 0..60 {
+            app.update();
+            lowest = lowest.min(app.world().get::<Position>(ball).unwrap().y as f64);
+        }
+        println!("CAPPED lowest={lowest:.3}");
+        assert!(lowest < 0.0, "the capped ball stopped at {lowest}");
+    }
+
     /// A hinge and a latch between the same two bodies repeat five rows.
     #[test]
     fn latched_hinges_add_no_energy_at_an_impact() {

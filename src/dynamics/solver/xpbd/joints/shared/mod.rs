@@ -10,6 +10,6 @@ mod constraint_rows;
 pub(crate) use constraint_rows::VelocityRowCache;
 #[cfg(feature = "3d")]
 pub(super) use constraint_rows::{
-    ConstraintRow, prepare_velocity_motor, prepare_velocity_rows, solve_constraint_rows,
-    solve_velocity_rows, velocity_drive_damping,
+    ConstraintRow, prepare_velocity_motor, prepare_velocity_rows, prepare_velocity_stop,
+    solve_constraint_rows, solve_velocity_rows, velocity_drive_damping,
 };

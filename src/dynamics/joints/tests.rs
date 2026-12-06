@@ -2062,6 +2062,54 @@ mod articulated_contacts {
         );
     }
 
+    /// A load resting on its slider's end stop is carried to the ground through the
+    /// stop: the foot's contact supports the load and the foot together.
+    #[test]
+    fn a_load_on_its_slider_stop_reaches_the_ground() {
+        let mut app = app(Vec3::new(0.0, -1.62, 0.0));
+        ground(&mut app, 0.8);
+        let foot = body(&mut app, 180.0, 60.0, Vec3::new(0.0, 0.1, 0.0));
+        app.world_mut()
+            .entity_mut(foot)
+            .insert((Collider::cuboid(0.6, 0.2, 0.6), Friction::new(0.8)));
+        // The load starts with the slider extended to its upper stop: the drive
+        // alone (85 kN/m over 20 mm) cannot hold 4000 kg in lunar gravity.
+        let load = body(&mut app, 4000.0, 6000.0, Vec3::new(0.0, 1.08, 0.0));
+        app.world_mut().spawn((
+            PrismaticJoint::new(load, foot)
+                .with_slider_axis(Vector::Y)
+                .with_local_anchor1(Vector::new(0.0, -1.0, 0.0))
+                .with_limits(-0.05, 0.02)
+                .with_motor(
+                    LinearMotor::new(MotorModel::ForceBased {
+                        stiffness: 85000.0,
+                        damping: 19000.0,
+                    })
+                    .with_max_force(12000.0),
+                ),
+            JointCollisionDisabled,
+        ));
+        for _ in 0..240 {
+            app.update();
+            finite_and_below(&app, &[foot, load], 10.0);
+        }
+        let support = app
+            .world()
+            .resource::<ContactGraph>()
+            .iter_active_touching()
+            .filter(|pair| pair.body1 == Some(foot) || pair.body2 == Some(foot))
+            .map(|pair| pair.total_normal_impulse_magnitude())
+            .sum::<f32>()
+            / DT;
+        let weight = (4000.0 + 180.0) * 1.62;
+        println!("SLIDER STOP support={support:.1} N weight={weight:.1} N");
+        assert!(speed(&app, load).length() < 0.01, "the load is at rest");
+        assert!(
+            (support / weight - 1.0).abs() < 0.02,
+            "the foot carries {support:.1} N of {weight:.1} N"
+        );
+    }
+
     /// A contact capped at 0.5 N s per step cannot stop a 1 kg body at 5 m/s at once.
     #[test]
     fn a_capped_contact_lets_a_fast_body_in() {

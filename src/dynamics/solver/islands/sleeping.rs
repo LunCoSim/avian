@@ -189,6 +189,7 @@ fn update_sleeping_states(
     solver_bodies: Res<SolverBodies>,
     mut query: Query<
         (
+            Entity,
             &mut SleepTimer,
             &SleepThreshold,
             &SolverBodyIndex,
@@ -204,9 +205,14 @@ fn update_sleeping_states(
     let delta_secs = time.delta_secs();
 
     islands.split_candidate_sleep_timer = 0.0;
+    // The body that set the current split candidate. Equal sleep timers are
+    // common (bodies that come to rest on the same step), so ties are broken
+    // by entity rather than by query iteration order, which depends on
+    // archetype creation order and is not part of the simulation state.
+    let mut split_candidate_body: Option<Entity> = None;
 
     // TODO: This would be nice to do in parallel.
-    for (mut sleep_timer, sleep_threshold, index, island_data) in query.iter_mut() {
+    for (entity, mut sleep_timer, sleep_threshold, index, island_data) in query.iter_mut() {
         let Some(solver_body) = solver_bodies.get(*index) else {
             continue;
         };
@@ -237,10 +243,14 @@ fn update_sleeping_states(
             && island.constraints_removed > 0
         {
             // The body wants to sleep, but its island needs splitting first.
-            if sleep_timer.0 > islands.split_candidate_sleep_timer {
+            let sleepier = sleep_timer.0 > islands.split_candidate_sleep_timer
+                || (sleep_timer.0 == islands.split_candidate_sleep_timer
+                    && split_candidate_body.is_some_and(|body| entity.to_bits() < body.to_bits()));
+            if sleepier {
                 // This island is now the sleepiest candidate for splitting.
                 islands.split_candidate = Some(island_data.island_id);
                 islands.split_candidate_sleep_timer = sleep_timer.0;
+                split_candidate_body = Some(entity);
             }
         }
     }
@@ -634,5 +644,117 @@ fn wake_all_islands(mut commands: Commands, islands: Res<PhysicsIslands>) {
 
     if !sleeping_islands.is_empty() {
         commands.queue(WakeIslands(sleeping_islands));
+    }
+}
+
+#[cfg(all(test, feature = "3d"))]
+mod tests {
+    use core::time::Duration;
+
+    use bevy::{mesh::MeshPlugin, prelude::*, time::TimeUpdateStrategy};
+
+    use crate::prelude::*;
+
+    const TIMESTEP: f32 = 1.0 / 64.0;
+
+    /// Islands that come to rest on the same step tie on their sleep timers.
+    /// Which of them is split (and so falls asleep) first must not depend on
+    /// the packing order of an ECS archetype.
+    #[test]
+    fn tied_split_candidates_ignore_archetype_order() {
+        #[derive(Component)]
+        struct PresentationMarker;
+
+        fn sleep_order(perturb: bool) -> Vec<Vec<usize>> {
+            let mut app = App::new();
+            app.add_plugins((
+                MinimalPlugins,
+                PhysicsPlugins::default(),
+                TransformPlugin,
+                AssetPlugin::default(),
+                MeshPlugin,
+            ));
+            app.insert_resource(Gravity(Vector::ZERO));
+            app.insert_resource(Time::<Fixed>::from_duration(Duration::from_secs_f32(
+                TIMESTEP,
+            )));
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+                TIMESTEP,
+            )));
+            app.finish();
+
+            // Two identical islands, each a pair of resting bodies held by a joint.
+            let bodies: Vec<Entity> = (0..4)
+                .map(|i| {
+                    app.world_mut()
+                        .spawn((
+                            RigidBody::Dynamic,
+                            Position(RVector::X * (3.0 * i as f64)),
+                            Mass(1.0),
+                            AngularInertia::new(Vec3::splat(1.0)),
+                        ))
+                        .id()
+                })
+                .collect();
+            let joints = [(0, 1), (2, 3)].map(|(a, b)| {
+                app.world_mut()
+                    .spawn(FixedJoint::new(bodies[a], bodies[b]))
+                    .id()
+            });
+            for _ in 0..4 {
+                app.update();
+            }
+
+            // Removing each joint leaves both islands waiting for a split.
+            for joint in joints {
+                app.world_mut().despawn(joint);
+            }
+            if perturb {
+                // Repack the first island's bodies so the second island is visited first.
+                for &body in &bodies[..2] {
+                    app.world_mut().entity_mut(body).insert(PresentationMarker);
+                    app.world_mut()
+                        .entity_mut(body)
+                        .remove::<PresentationMarker>();
+                }
+            }
+            let packed = app
+                .world_mut()
+                .query_filtered::<Entity, With<RigidBody>>()
+                .iter(app.world())
+                .collect::<Vec<_>>();
+            // Unfixed tie-breaking takes the island of the first body visited.
+            let second_island_first = bodies[2..].contains(&packed[0]);
+            assert_eq!(
+                second_island_first, perturb,
+                "fixture must change query order"
+            );
+
+            let mut order = Vec::new();
+            for _ in 0..80 {
+                app.update();
+                order.push(
+                    bodies
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, body)| app.world().get::<Sleeping>(**body).is_some())
+                        .map(|(index, _)| index)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            order
+        }
+
+        let reference = sleep_order(false);
+        let first_asleep = reference
+            .iter()
+            .find(|asleep| !asleep.is_empty())
+            .expect("the resting islands fall asleep");
+        assert_ne!(
+            first_asleep.len(),
+            4,
+            "fixture must split the tied islands on different steps"
+        );
+        assert_eq!(sleep_order(true), reference);
     }
 }

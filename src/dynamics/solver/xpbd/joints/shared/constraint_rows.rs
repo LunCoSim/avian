@@ -254,10 +254,7 @@ pub(crate) fn solve_velocity_rows(
         result[stop.row] = 0.0;
     }
     if let Some(motor) = &mut cache.motor {
-        let bounded = result[5].clamp(
-            -motor.cap - motor.accumulated,
-            motor.cap - motor.accumulated,
-        );
+        let bounded = bound_motor_impulse(result[5], motor.cap, motor.accumulated);
         if bounded != result[5] {
             for i in 0..6 {
                 rhs[i] -= cache.mass[i][5] * bounded;
@@ -275,6 +272,21 @@ pub(crate) fn solve_velocity_rows(
         b.angular_velocity += response[3] * lambda;
     }
     result
+}
+
+/// Bound a drive's pass impulse by what remains of its torque budget.
+///
+/// A diverged solve leaves the budget non-finite. The bound is then non-finite
+/// too, so the divergence reaches body state, where the application detects and
+/// contains it, instead of aborting the step.
+fn bound_motor_impulse(impulse: f64, cap: f64, accumulated: f64) -> f64 {
+    let lower = -cap - accumulated;
+    let upper = cap - accumulated;
+    if lower <= upper {
+        impulse.clamp(lower, upper)
+    } else {
+        f64::NAN
+    }
 }
 
 // A rank-revealing symmetric elimination is required for valid locked axes.
@@ -449,7 +461,17 @@ struct VelocityMotor {
 
 #[cfg(all(test, feature = "3d"))]
 mod tests {
-    use super::{MobileMassFactor, solve_mobile_rows};
+    use super::{MobileMassFactor, bound_motor_impulse, solve_mobile_rows};
+
+    #[test]
+    fn a_drive_budget_bounds_its_impulse_and_carries_divergence_without_panicking() {
+        assert_eq!(bound_motor_impulse(5.0, 2.0, 0.5), 1.5);
+        assert_eq!(bound_motor_impulse(-5.0, 2.0, 0.5), -2.5);
+        assert_eq!(bound_motor_impulse(0.25, 2.0, 0.5), 0.25);
+        assert!(bound_motor_impulse(0.25, 2.0, f64::NAN).is_nan());
+        assert!(bound_motor_impulse(0.25, f64::NAN, 0.0).is_nan());
+        assert!(bound_motor_impulse(0.25, f64::INFINITY, f64::INFINITY).is_nan());
+    }
 
     #[test]
     fn block_solves_mobile_rows_without_actuating_locked_directions() {

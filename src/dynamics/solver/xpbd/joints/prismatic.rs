@@ -139,8 +139,10 @@ impl XpbdConstraint<2> for PrismaticJoint {
                 rows[i + 3].angular2 = n;
             }
         }
-        // A stop the slider is pressed against is a row of the joint, so whatever
-        // pushes one body feels the other through it. It may only push.
+        // A stop the slider reaches within the look-ahead is a row of the joint, so
+        // whatever pushes one body feels the other through it. It may only push.
+        let horizon = core::mem::take(&mut data.velocity_cache.stop_horizon);
+        let horizon = if horizon > 0.0 { horizon } else { dt };
         let stop = self
             .limits
             .filter(|_| self.limit_compliance == 0.0)
@@ -153,9 +155,9 @@ impl XpbdConstraint<2> for PrismaticJoint {
                     + angular2.dot(b.angular_velocity);
                 let slide = separation.dot(axis);
                 let (lower, upper) = (slide - limits.min, limits.max - slide);
-                let engaged = if lower <= STOP_ENGAGEMENT && speed <= 0.0 {
+                let engaged = if lower <= (-speed).max(0.0) * horizon + STOP_CONTACT {
                     Some((1.0, lower))
-                } else if upper <= STOP_ENGAGEMENT && speed >= 0.0 {
+                } else if upper <= speed.max(0.0) * horizon + STOP_CONTACT {
                     Some((-1.0, upper))
                 } else {
                     None
@@ -290,10 +292,10 @@ impl PrismaticJoint {
     }
 }
 
-/// How close to a stop, in metres, a slider must be for the stop to take part in
-/// the velocity solve. Closer stops are reached within the next substep.
+/// Distance, in metres, within which a slider at rest is on its stop. It covers
+/// the rounding of the `f32` joint frames.
 #[cfg(feature = "3d")]
-const STOP_ENGAGEMENT: f32 = 1.0e-3;
+const STOP_CONTACT: f32 = 1.0e-5;
 
 #[cfg(feature = "3d")]
 impl PrismaticJoint {

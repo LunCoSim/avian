@@ -15,9 +15,12 @@
 //! the response. Its impulses count against the drive's budget for the substep, and
 //! the joint pass that follows every contact pass enforces the limit.
 //!
-//! A slider stop the bodies are pressed against at the start of the step is a hard
-//! row of the response, so a leg that has bottomed out carries its hull into the
-//! contact. The stop's own pass keeps it one-sided.
+//! A slider stop is a row of the response while the slider closes on it or rests
+//! against it, so a leg that has bottomed out carries its hull into the contact.
+//! A slider moving away from its stop is free: each contact pass picks the
+//! response for the stops engaged at its start, and every set of engaged stops
+//! is factored once per step when first used. The stop's own pass closes the
+//! remaining gap and keeps it one-sided.
 //!
 //! Position drives, hinge limits, compliant rows, and spherical and distance joints
 //! are not part of the response. Their existing passes still own them.
@@ -50,6 +53,13 @@ const REDUNDANT_PIVOT: f64 = 1e-6;
 /// mobility of the two bodies alone are locked by the joints. What remains is the
 /// rounding error of the `f32` response, and its reciprocal is not a mass.
 const LOCKED_CONTACT: f32 = 1e-5;
+
+/// Most joint stops one mechanism can reach in one step.
+const MAX_STOPS: usize = 16;
+
+/// Relative speed, in metres per second, below which a slider moving away from
+/// its stop is still resting on it. It covers the rounding of `f32` velocities.
+const STOP_REST_SPEED: f64 = 1e-4;
 
 /// A linear and an angular world-space vector.
 type Spatial = [Vec3; 2];
@@ -121,6 +131,8 @@ struct JointRows {
     drive: Option<f64>,
     /// Gradients as `[linear1, linear2, angular1, angular2]`.
     gradients: [[Vec3; 4]; 6],
+    /// A stop this step may reach: its row and the sign its impulse must have.
+    stop: Option<(usize, f64)>,
     /// Impulse applied by the articulated response this step.
     impulse: [f32; 6],
 }
@@ -138,6 +150,23 @@ struct Mechanism {
     bodies: Vec<SolverBodyIndex>,
     contact_bodies: usize,
     joints: Vec<JointRows>,
+    /// Joints with a stop row, by stop bit.
+    stops: Vec<usize>,
+    /// Inverse mass of each body.
+    mass: Vec<SpatialMap>,
+    /// Responses for the sets of engaged stops used so far this step.
+    solves: Vec<MechanismSolve>,
+    /// The solve contact passes currently use.
+    current: usize,
+    /// Impulses not yet passed on to bodies without contacts.
+    pending: Vec<Spatial>,
+}
+
+/// The response of a mechanism with one set of engaged stops.
+#[derive(Clone, Debug, Default)]
+struct MechanismSolve {
+    /// Bit `k` set when the stop of `Mechanism::stops[k]` is a row.
+    engaged: u32,
     /// `(joint, row)` of each factored row, with the drive rows last.
     rows: Vec<(usize, usize)>,
     /// Number of hard rows. Their factor is the leading block of `factor`.
@@ -148,14 +177,12 @@ struct Mechanism {
     response: Vec<SpatialMap>,
     /// Multiplier of factored row `r` per unit impulse at `c`, at `r * contact_bodies + c`.
     multipliers: Vec<Spatial>,
-    /// Impulses not yet passed on to bodies without contacts.
-    pending: Vec<Spatial>,
 }
 
 impl Mechanism {
-    /// Factor the joint rows and compute the response of every body.
+    /// Collect masses and stops. Responses are factored when first used.
     fn prepare(&mut self, solver_bodies: &SolverBodies) {
-        let mass: Vec<SpatialMap> = self
+        self.mass = self
             .bodies
             .iter()
             .map(|body| {
@@ -164,7 +191,138 @@ impl Mechanism {
                     .map_or(SpatialMap::ZERO, SpatialMap::mass)
             })
             .collect();
-        self.rows.clear();
+        self.stops.clear();
+        self.stops.extend(
+            self.joints
+                .iter()
+                .enumerate()
+                .filter(|(_, joint)| joint.stop.is_some())
+                .map(|(index, _)| index),
+        );
+        assert!(
+            self.stops.len() <= MAX_STOPS,
+            "a mechanism may reach at most {MAX_STOPS} joint stops in one step"
+        );
+        self.pending.clear();
+        self.pending.resize(self.contact_bodies, [Vec3::ZERO; 2]);
+        self.solves.clear();
+        let loads = vec![[Vec3::ZERO; 2]; self.contact_bodies];
+        let engaged = self.choose_stops(&loads, solver_bodies);
+        self.current = self.solve_index(engaged);
+    }
+
+    /// Stops the slider is not moving away from, and those it closes on.
+    fn approach(&self, solver_bodies: &SolverBodies) -> (u32, u32) {
+        let (mut staying, mut closing) = (0, 0);
+        for (bit, joint) in self
+            .stops
+            .iter()
+            .map(|index| &self.joints[*index])
+            .enumerate()
+        {
+            let (row, sign) = joint.stop.expect("stops list only joints with a stop");
+            let speed: f64 = (0..2)
+                .filter_map(|side| {
+                    let body = solver_bodies.get(joint.bodies[side])?;
+                    Some(dot(
+                        joint.gradient(row, side),
+                        [body.linear_velocity, body.angular_velocity],
+                    ))
+                })
+                .sum();
+            let approach = -sign * speed;
+            if approach >= -STOP_REST_SPEED {
+                staying |= 1 << bit;
+            }
+            if approach > STOP_REST_SPEED {
+                closing |= 1 << bit;
+            }
+        }
+        (staying, closing)
+    }
+
+    /// Choose the stops contact impulses pass through. A stop the slider moves away
+    /// from is free. Of the others, a stop takes part if the contact loads already
+    /// carried in this substep press it, or if the slider closes on it and those
+    /// loads do not pull it away.
+    fn choose_stops(&mut self, loads: &[Spatial], solver_bodies: &SolverBodies) -> u32 {
+        let (staying, closing) = self.approach(solver_bodies);
+        let solve = self.solve_index(staying);
+        let solve = &self.solves[solve];
+        let contacts = self.contact_bodies;
+        let mut engaged = 0;
+        for (bit, joint) in self.stops.iter().enumerate() {
+            if staying & (1 << bit) == 0 {
+                continue;
+            }
+            let (row, sign) = self.joints[*joint]
+                .stop
+                .expect("stops list only joints with a stop");
+            let Some(factored) = solve.rows.iter().position(|entry| *entry == (*joint, row)) else {
+                continue;
+            };
+            let impulse: f32 = loads
+                .iter()
+                .enumerate()
+                .map(|(contact, load)| {
+                    let multiplier = solve.multipliers[factored * contacts + contact];
+                    multiplier[0].dot(load[0]) + multiplier[1].dot(load[1])
+                })
+                .sum();
+            let pressed = sign * f64::from(impulse);
+            if pressed > 0.0 || (closing & (1 << bit) != 0 && pressed >= 0.0) {
+                engaged |= 1 << bit;
+            }
+        }
+        engaged
+    }
+
+    /// The index of the solve with these engaged stops, factoring it if needed.
+    fn solve_index(&mut self, engaged: u32) -> usize {
+        if let Some(index) = self
+            .solves
+            .iter()
+            .position(|solve| solve.engaged == engaged)
+        {
+            return index;
+        }
+        let solve = self.factor(engaged);
+        self.solves.push(solve);
+        self.solves.len() - 1
+    }
+
+    /// Switch contact passes to these engaged stops. Impulses already passed
+    /// through the previous response are delivered first.
+    fn engage(
+        &mut self,
+        engaged: u32,
+        solver_bodies: &mut SolverBodies,
+        drive_impulses: &mut [f32],
+    ) {
+        if self.solves[self.current].engaged != engaged {
+            self.flush(solver_bodies, drive_impulses);
+            self.current = self.solve_index(engaged);
+        }
+    }
+
+    fn is_row(&self, engaged: u32, joint: usize, row: usize) -> bool {
+        match self.joints[joint].stop {
+            Some((stop, _)) if stop == row => self
+                .stops
+                .iter()
+                .position(|index| *index == joint)
+                .is_some_and(|bit| engaged & (1 << bit) != 0),
+            _ => true,
+        }
+    }
+
+    /// Factor the joint rows and compute the response of every body.
+    fn factor(&self, engaged: u32) -> MechanismSolve {
+        let mass = &self.mass;
+        let mut solve = MechanismSolve {
+            engaged,
+            ..Default::default()
+        };
         // Each row's `W Jᵀ`, with the local index of the body on each side.
         let mut sides: Vec<[Option<(usize, Spatial, Spatial)>; 2]> = Vec::new();
         for drives in [false, true] {
@@ -173,7 +331,9 @@ impl Mechanism {
                     .bodies
                     .map(|body| self.bodies.iter().position(|known| *known == body));
                 for row in 0..6 {
-                    if (row == 5 && joint.drive.is_some()) != drives {
+                    if (row == 5 && joint.drive.is_some()) != drives
+                        || !self.is_row(engaged, joint_index, row)
+                    {
                         continue;
                     }
                     let side = |side: usize| {
@@ -183,19 +343,18 @@ impl Mechanism {
                     };
                     let pair = [side(0), side(1)];
                     if pair.iter().any(Option::is_some) {
-                        self.rows.push((joint_index, row));
+                        solve.rows.push((joint_index, row));
                         sides.push(pair);
                     }
                 }
             }
             if !drives {
-                self.hard_rows = self.rows.len();
+                solve.hard_rows = solve.rows.len();
             }
         }
 
-        let count = self.rows.len();
-        self.factor.clear();
-        self.factor.resize(count * count, 0.0);
+        let count = solve.rows.len();
+        solve.factor.resize(count * count, 0.0);
         for i in 0..count {
             for j in 0..=i {
                 let mut value = 0.0;
@@ -206,26 +365,23 @@ impl Mechanism {
                         }
                     }
                 }
-                self.factor[i * count + j] = value;
+                solve.factor[i * count + j] = value;
             }
-            if i >= self.hard_rows {
-                let softness = self.joints[self.rows[i].0].drive.unwrap_or_default();
-                self.factor[i * count + i] += softness;
+            if i >= solve.hard_rows {
+                let softness = self.joints[solve.rows[i].0].drive.unwrap_or_default();
+                solve.factor[i * count + i] += softness;
             }
         }
-        factorize(&mut self.factor, count);
+        factorize(&mut solve.factor, count);
 
         let contacts = self.contact_bodies;
-        self.pending.clear();
-        self.pending.resize(contacts, [Vec3::ZERO; 2]);
-        self.response.clear();
-        self.response
+        solve
+            .response
             .resize(self.bodies.len() * contacts, SpatialMap::ZERO);
-        self.multipliers.clear();
-        self.multipliers.resize(count * contacts, [Vec3::ZERO; 2]);
+        solve.multipliers.resize(count * contacts, [Vec3::ZERO; 2]);
         let mut solution = vec![0.0; count];
         for contact in 0..contacts {
-            self.response[contact * contacts + contact] = mass[contact];
+            solve.response[contact * contacts + contact] = mass[contact];
             for column in 0..6 {
                 let velocity = mass[contact].apply(unit_impulse(column));
                 for (value, pair) in solution.iter_mut().zip(&sides) {
@@ -236,22 +392,26 @@ impl Mechanism {
                         .map(|(_, gradient, _)| dot(*gradient, velocity))
                         .sum::<f64>();
                 }
-                substitute(&self.factor, count, &mut solution);
+                substitute(&solve.factor, count, &mut solution);
                 for (row, (value, pair)) in solution.iter().zip(&sides).enumerate() {
                     let value = *value as f32;
-                    self.multipliers[row * contacts + contact][column / 3][column % 3] = value;
+                    solve.multipliers[row * contacts + contact][column / 3][column % 3] = value;
                     for (body, _, response) in pair.iter().flatten() {
-                        self.response[body * contacts + contact]
+                        solve.response[body * contacts + contact]
                             .add_column(column, response.map(|part| part * value));
                     }
                 }
             }
         }
+        solve
     }
 
-    /// Remove velocities that violate the hard joint rows. Drives are left alone.
+    /// Remove velocities that violate the hard joint rows. Drives are left alone,
+    /// and so are stops: their own pass lets a slider close the remaining gap.
     fn project(&mut self, solver_bodies: &mut SolverBodies, solution: &mut Vec<f64>) {
-        let hard = &self.rows[..self.hard_rows];
+        let free = self.solve_index(0);
+        let solve = &self.solves[free];
+        let hard = &solve.rows[..solve.hard_rows];
         solution.clear();
         solution.extend(hard.iter().map(|(joint, row)| {
             let joint = &self.joints[*joint];
@@ -265,7 +425,7 @@ impl Mechanism {
                 })
                 .sum::<f64>()
         }));
-        substitute(&self.factor, self.rows.len(), solution);
+        substitute(&solve.factor, solve.rows.len(), solution);
         for ((joint, row), value) in hard.iter().zip(solution.iter()) {
             let joint = &mut self.joints[*joint];
             let value = *value as f32;
@@ -296,33 +456,39 @@ impl Mechanism {
         if self.pending.iter().all(|p| *p == [Vec3::ZERO; 2]) {
             return;
         }
+        let solve = &self.solves[self.current];
         for (local, index) in self.bodies.iter().enumerate().skip(contacts) {
             if let Some(body) = solver_bodies.get_mut(*index) {
                 for (contact, impulse) in self.pending.iter().enumerate() {
                     add_velocity(
                         body,
-                        self.response[local * contacts + contact].apply(*impulse),
+                        solve.response[local * contacts + contact].apply(*impulse),
                     );
                 }
             }
         }
-        for (row, (joint, joint_row)) in self.rows.iter().enumerate() {
+        for (row, (joint, joint_row)) in solve.rows.iter().enumerate() {
             let impulse = self
                 .pending
                 .iter()
                 .enumerate()
                 .map(|(contact, impulse)| {
-                    let multiplier = self.multipliers[row * contacts + contact];
+                    let multiplier = solve.multipliers[row * contacts + contact];
                     multiplier[0].dot(impulse[0]) + multiplier[1].dot(impulse[1])
                 })
                 .sum::<f32>();
             let joint = &mut self.joints[*joint];
             joint.impulse[*joint_row] += impulse;
-            if row >= self.hard_rows {
+            if row >= solve.hard_rows {
                 drive_impulses[joint.slot] += impulse;
             }
         }
         self.pending.fill([Vec3::ZERO; 2]);
+    }
+
+    /// Response of body slot `body` to an impulse at contact body slot `contact`.
+    fn response(&self, body: usize, contact: usize) -> SpatialMap {
+        self.solves[self.current].response[body * self.contact_bodies + contact]
     }
 }
 
@@ -380,8 +546,10 @@ fn substitute(factor: &[f64], stride: usize, value: &mut [f64]) {
 struct ContactResponse {
     /// The mechanism and contact-body slot of each side.
     slots: [Option<(usize, usize)>; 2],
-    /// Velocity of side `i` for an impulse on side `j`.
-    response: [[SpatialMap; 2]; 2],
+    /// Response of each responding body without its joints.
+    free: [SpatialMap; 2],
+    /// The solve of each side's mechanism that the row masses were prepared with.
+    prepared: [Option<usize>; 2],
 }
 
 /// Equal and opposite impulses at the two contact anchors.
@@ -391,12 +559,30 @@ fn contact_impulse(impulse: Vec3, r1: Vec3, r2: Vec3) -> [Spatial; 2] {
 }
 
 impl ContactResponse {
+    /// The current solve of each side's mechanism.
+    fn solves(&self, mechanisms: &[Mechanism]) -> [Option<usize>; 2] {
+        self.slots
+            .map(|slot| slot.map(|(mechanism, _)| mechanisms[mechanism].current))
+    }
+
+    /// Velocity of side `i` for an impulse on side `j`.
+    fn response(&self, mechanisms: &[Mechanism]) -> [[SpatialMap; 2]; 2] {
+        core::array::from_fn(|side| {
+            core::array::from_fn(|source| match (self.slots[side], self.slots[source]) {
+                (Some((mechanism, slot)), Some((other, from))) if mechanism == other => {
+                    mechanisms[mechanism].response(slot, from)
+                }
+                (None, None) if side == source => self.free[side],
+                _ => SpatialMap::ZERO,
+            })
+        })
+    }
+
     /// Use the response of the mechanism as the mass each contact row sees.
     ///
-    /// `free` is the response of each body without its joints. A row that the joints
-    /// lock cannot be changed by any impulse, so it carries none.
-    fn prepare_masses(&self, constraint: &mut ContactConstraint, free: [SpatialMap; 2]) {
-        let response = self.response;
+    /// A row that the joints lock cannot be changed by any impulse, so it carries none.
+    fn prepare_masses(&self, constraint: &mut ContactConstraint, response: &[[SpatialMap; 2]; 2]) {
+        let free = self.free;
         let normal = constraint.normal;
         let tangents = constraint.tangent_directions();
         for point in &mut constraint.points {
@@ -466,6 +652,8 @@ pub(crate) struct ArticulatedContacts {
     /// Mechanism root of each solver body.
     parents: Vec<u32>,
     solution: Vec<f64>,
+    /// Contact impulse on each contact body of each mechanism, for choosing stops.
+    loads: Vec<Vec<Spatial>>,
 }
 
 impl ArticulatedContacts {
@@ -501,6 +689,63 @@ impl ArticulatedContacts {
         );
     }
 
+    /// Choose each mechanism's engaged stops for one pass, from the velocities and
+    /// the contact impulses at its start. The choice does not depend on the order
+    /// in which the pass visits the contacts.
+    fn engage_stops(
+        &mut self,
+        solver_bodies: &mut SolverBodies,
+        constraints: &[&mut ContactConstraint],
+    ) {
+        if self
+            .mechanisms
+            .iter()
+            .all(|mechanism| mechanism.stops.is_empty())
+        {
+            return;
+        }
+        let loads = &mut self.loads;
+        loads.resize_with(self.mechanisms.len(), Vec::new);
+        for (load, mechanism) in loads.iter_mut().zip(&self.mechanisms) {
+            load.clear();
+            load.resize(mechanism.contact_bodies, [Vec3::ZERO; 2]);
+        }
+        for (contact, constraint) in self.contacts.iter().zip(constraints) {
+            if contact
+                .slots
+                .iter()
+                .flatten()
+                .all(|(mechanism, _)| self.mechanisms[*mechanism].stops.is_empty())
+            {
+                continue;
+            }
+            let tangents = constraint.tangent_directions();
+            for point in &constraint.points {
+                let tangent = point
+                    .tangent_part
+                    .as_ref()
+                    .map_or(default(), |part| part.impulse);
+                let impulse = point.normal_part.impulse * constraint.normal
+                    + tangent.x * tangents[0]
+                    + tangent.y * tangents[1];
+                let sides = contact_impulse(impulse, point.anchor1, point.anchor2);
+                for (slot, side) in contact.slots.iter().zip(sides) {
+                    if let Some((mechanism, slot)) = slot {
+                        let load = &mut loads[*mechanism][*slot];
+                        load[0] += side[0];
+                        load[1] += side[1];
+                    }
+                }
+            }
+        }
+        for (mechanism, load) in self.mechanisms.iter_mut().zip(loads.iter()) {
+            if !mechanism.stops.is_empty() {
+                let engaged = mechanism.choose_stops(load, solver_bodies);
+                mechanism.engage(engaged, solver_bodies, &mut self.drive_impulses);
+            }
+        }
+    }
+
     fn run(
         &mut self,
         solver_bodies: &mut SolverBodies,
@@ -511,11 +756,19 @@ impl ArticulatedContacts {
         if constraints.is_empty() {
             return;
         }
+        self.engage_stops(solver_bodies, constraints);
         for index in self.order.iter().copied() {
-            let contact = &self.contacts[index];
             let constraint = &mut *constraints[index];
+            let contact = &mut self.contacts[index];
+            let response = contact.response(&self.mechanisms);
+            let solves = contact.solves(&self.mechanisms);
+            if contact.prepared != solves {
+                contact.prepare_masses(constraint, &response);
+                contact.prepared = solves;
+            }
+            let contact = &self.contacts[index];
             let mut total = [[Vec3::ZERO; 2]; 2];
-            let response = &contact.response;
+            let response = &response;
             let respond = |body1: &mut SolverBody,
                            body2: &mut SolverBody,
                            impulse: Vec3,
@@ -585,10 +838,7 @@ impl ArticulatedContacts {
                     if !indices.contains(index)
                         && let Some(body) = solver_bodies.get_mut(*index)
                     {
-                        add_velocity(
-                            body,
-                            mechanism.response[local * contacts + slot].apply(impulse),
-                        );
+                        add_velocity(body, mechanism.response(local, slot).apply(impulse));
                     }
                 }
             }
@@ -654,6 +904,7 @@ fn collect_rows<J>(
     body_indices: &Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
     solver_bodies: &SolverBodies,
     substep: f32,
+    step: f32,
     cache: impl Fn(&mut J::SolverData) -> &mut VelocityRowCache,
     output: &mut Vec<JointRows>,
 ) where
@@ -686,6 +937,8 @@ fn collect_rows<J>(
             continue;
         }
         let saturated = cache(&mut data).motor_is_saturated();
+        // The response is held for the whole step: include every stop reached in it.
+        cache(&mut data).stop_horizon = step;
         joint.prepare_velocity_projection(state, inertia, &mut data, substep);
         let mut gradients = cache(&mut data).gradients;
         let drive = cache(&mut data).motor_softness().filter(|_| !saturated);
@@ -701,6 +954,7 @@ fn collect_rows<J>(
                 slot: output.len(),
                 drive,
                 gradients,
+                stop: cache(&mut data).stop(),
                 impulse: [0.0; 6],
             });
         }
@@ -758,6 +1012,7 @@ fn prepare_mechanisms(
         &body_indices,
         &solver_bodies,
         substep,
+        time.delta_secs(),
         |data| &mut data.velocity_cache,
         joints,
     );
@@ -767,6 +1022,7 @@ fn prepare_mechanisms(
         &body_indices,
         &solver_bodies,
         substep,
+        time.delta_secs(),
         |data| &mut data.velocity_cache,
         joints,
     );
@@ -776,6 +1032,7 @@ fn prepare_mechanisms(
         &body_indices,
         &solver_bodies,
         substep,
+        time.delta_secs(),
         |data| &mut data.velocity_cache,
         joints,
     );
@@ -869,9 +1126,18 @@ fn prepare_contact_responses(
                 }),
             ))
         });
+        let free = core::array::from_fn(|side| {
+            if !responds[side] {
+                return SpatialMap::ZERO;
+            }
+            solver_bodies
+                .get_inertia(bodies[side])
+                .map_or(SpatialMap::ZERO, SpatialMap::mass)
+        });
         contacts.push(ContactResponse {
             slots,
-            response: [[SpatialMap::ZERO; 2]; 2],
+            free,
+            prepared: [None; 2],
         });
     }
 
@@ -903,32 +1169,9 @@ fn prepare_contact_responses(
     }
 
     for (contact, constraint) in contacts.iter_mut().zip(&mut constraints) {
-        let bodies = [constraint.body_index1, constraint.body_index2];
-        let responds = responding_sides(constraint);
-        for side in 0..2 {
-            for source in 0..2 {
-                contact.response[side][source] = match (contact.slots[side], contact.slots[source])
-                {
-                    (Some((mechanism, slot)), Some((other, from))) if mechanism == other => {
-                        let mechanism = &mechanisms[mechanism];
-                        mechanism.response[slot * mechanism.contact_bodies + from]
-                    }
-                    (None, None) if side == source && responds[side] => solver_bodies
-                        .get_inertia(bodies[side])
-                        .map_or(SpatialMap::ZERO, SpatialMap::mass),
-                    _ => SpatialMap::ZERO,
-                };
-            }
-        }
-        let free = core::array::from_fn(|side| {
-            if !responds[side] {
-                return SpatialMap::ZERO;
-            }
-            solver_bodies
-                .get_inertia(bodies[side])
-                .map_or(SpatialMap::ZERO, SpatialMap::mass)
-        });
-        contact.prepare_masses(constraint, free);
+        let response = contact.response(mechanisms);
+        contact.prepare_masses(constraint, &response);
+        contact.prepared = contact.solves(mechanisms);
     }
 }
 

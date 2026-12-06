@@ -393,9 +393,17 @@ pub(crate) struct VelocityRowCache {
     mass: [[f64; 6]; 6],
     motor: Option<VelocityMotor>,
     stop: Option<VelocityStop>,
+    /// Time over which the next preparation looks ahead for a stop the joint
+    /// reaches. Zero means the preparation's own time step.
+    pub(crate) stop_horizon: f32,
 }
 
 impl VelocityRowCache {
+    /// The prepared stop's row and the sign its impulse must have.
+    pub(crate) fn stop(&self) -> Option<(usize, f64)> {
+        self.stop.map(|stop| (stop.row, stop.sign))
+    }
+
     /// The softness of the prepared velocity drive.
     pub(crate) fn motor_softness(&self) -> Option<f64> {
         self.motor.map(|motor| motor.softness)

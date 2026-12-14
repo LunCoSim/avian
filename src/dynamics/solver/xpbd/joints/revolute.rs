@@ -208,14 +208,17 @@ impl XpbdConstraint<2> for RevoluteJoint {
                 rows[i + 3].angular2 = -gradient;
             }
         }
-        if super::shared::velocity_drive_damping(&self.motor).is_some() {
+        if super::shared::velocity_axis_active(&self.motor, self.armature) {
             rows[5].angular1 = -axis1;
             rows[5].angular2 = axis1;
         }
         super::shared::prepare_velocity_rows(inertias, &rows, &mut data.velocity_cache);
-        super::shared::prepare_velocity_motor(
+        let axis_velocity = f64::from(axis1.dot(b.angular_velocity - a.angular_velocity));
+        super::shared::prepare_velocity_axis(
             &mut data.velocity_cache,
             &self.motor,
+            self.armature,
+            axis_velocity,
             dt,
             data.velocity_motor_impulse,
         );

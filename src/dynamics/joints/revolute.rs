@@ -72,6 +72,14 @@ pub struct RevoluteJoint {
     pub limit_compliance: f32,
     /// A motor for driving the joint.
     pub motor: AngularMotor,
+    /// Armature: the inertia of a rotor geared to the hinge, reflected to the
+    /// joint axis (kg * m^2). It resists changes of the relative angular velocity
+    /// about [`hinge_axis`](Self::hinge_axis) without adding inertia to either body.
+    ///
+    /// Zero adds no armature. Only a finite positive value takes part in the
+    /// solve; validate authored values before they reach the joint.
+    #[cfg(feature = "3d")]
+    pub armature: f32,
 }
 
 impl EntityConstraint<2> for RevoluteJoint {
@@ -101,6 +109,8 @@ impl RevoluteJoint {
             align_compliance: 0.0,
             limit_compliance: 0.0,
             motor: AngularMotor::new_disabled(MotorModel::DEFAULT),
+            #[cfg(feature = "3d")]
+            armature: 0.0,
         }
     }
 
@@ -341,6 +351,15 @@ impl RevoluteJoint {
     #[inline]
     pub const fn with_limit_compliance(mut self, compliance: f32) -> Self {
         self.limit_compliance = compliance;
+        self
+    }
+
+    /// Sets the [`armature`](Self::armature), the reflected rotor inertia about
+    /// the hinge axis (kg * m^2).
+    #[inline]
+    #[cfg(feature = "3d")]
+    pub const fn with_armature(mut self, armature: f32) -> Self {
+        self.armature = armature;
         self
     }
 

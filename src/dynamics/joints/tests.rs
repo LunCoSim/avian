@@ -2219,3 +2219,119 @@ mod articulated_contacts {
         assert!(speed(&app, bodies[0]).length() < 0.02);
     }
 }
+
+/// Spins a body about its centre on a hinge to a static anchor for one second and
+/// returns its angular velocity about the hinge axis.
+#[cfg(feature = "3d")]
+fn hinge_spin_after_one_second(
+    joint: impl FnOnce(Entity, Entity) -> RevoluteJoint,
+    torque: f32,
+) -> f32 {
+    let mut app = create_app();
+    app.finish();
+    let anchor = app
+        .world_mut()
+        .spawn((RigidBody::Static, Position(RVector::ZERO)))
+        .id();
+    let body = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Position(RVector::ZERO),
+            Mass(1.0),
+            AngularInertia::new(Vec3::splat(1.0)),
+            ConstantTorque(Vector::Z * torque),
+            SleepingDisabled,
+        ))
+        .id();
+    app.world_mut().spawn(joint(anchor, body));
+    app.update();
+    for _ in 0..(1.0 / TIMESTEP) as usize {
+        app.update();
+    }
+    z_spin(app.world().get::<AngularVelocity>(body).unwrap())
+}
+
+/// A rotor geared to the hinge adds its inertia to the axis: a constant torque
+/// accelerates the body at `torque / (inertia + armature)`.
+#[cfg(feature = "3d")]
+#[test]
+fn armature_adds_rotor_inertia_to_the_hinge_axis() {
+    let free = hinge_spin_after_one_second(RevoluteJoint::new, 2.0);
+    let geared =
+        hinge_spin_after_one_second(|a, b| RevoluteJoint::new(a, b).with_armature(3.0), 2.0);
+    assert_relative_eq!(free, 2.0, epsilon = 0.02);
+    assert_relative_eq!(geared, 2.0 / (1.0 + 3.0), epsilon = 0.01);
+}
+
+/// A velocity drive spins up the hinge and its rotor together: with damping `d` and
+/// target `w`, the speed is `w (1 - exp(-d t / (inertia + armature)))`.
+#[cfg(feature = "3d")]
+#[test]
+fn velocity_drive_spins_up_the_armature_with_the_body() {
+    let drive = |armature: f32| {
+        move |a, b| {
+            RevoluteJoint::new(a, b)
+                .with_armature(armature)
+                .with_motor(AngularMotor {
+                    target_velocity: 1.0,
+                    max_torque: 100.0,
+                    motor_model: MotorModel::ForceBased {
+                        stiffness: 0.0,
+                        damping: 2.0,
+                    },
+                    ..default()
+                })
+        }
+    };
+    let expected = |inertia: f32| 1.0 - (-2.0 / inertia).exp();
+    assert_relative_eq!(
+        hinge_spin_after_one_second(drive(0.0), 0.0),
+        expected(1.0),
+        epsilon = 0.02
+    );
+    assert_relative_eq!(
+        hinge_spin_after_one_second(drive(1.0), 0.0),
+        expected(2.0),
+        epsilon = 0.02
+    );
+}
+
+/// A drive at its torque limit applies that torque to the body and rotor together.
+#[cfg(feature = "3d")]
+#[test]
+fn saturated_drive_accelerates_body_and_armature_at_its_limit() {
+    let spin = |armature: f32| {
+        hinge_spin_after_one_second(
+            move |a, b| {
+                RevoluteJoint::new(a, b)
+                    .with_armature(armature)
+                    .with_motor(AngularMotor {
+                        target_velocity: 100.0,
+                        max_torque: 0.5,
+                        motor_model: MotorModel::ForceBased {
+                            stiffness: 0.0,
+                            damping: 1000.0,
+                        },
+                        ..default()
+                    })
+            },
+            0.0,
+        )
+    };
+    assert_relative_eq!(spin(0.0), 0.5, epsilon = 0.01);
+    assert_relative_eq!(spin(1.0), 0.5 / (1.0 + 1.0), epsilon = 0.01);
+}
+
+/// Only a finite positive armature takes part in the solve.
+#[cfg(feature = "3d")]
+#[test]
+fn non_positive_or_non_finite_armature_adds_no_inertia() {
+    for armature in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let spin = hinge_spin_after_one_second(
+            |a, b| RevoluteJoint::new(a, b).with_armature(armature),
+            2.0,
+        );
+        assert_relative_eq!(spin, 2.0, epsilon = 0.02);
+    }
+}

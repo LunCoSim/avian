@@ -127,7 +127,8 @@ struct JointRows {
     bodies: [SolverBodyIndex; 2],
     /// Index of this joint's drive in [`ArticulatedContacts::drive_impulses`].
     slot: usize,
-    /// Softness of a velocity drive on row 5 that is below its torque limit.
+    /// Softness of row 5 from a velocity drive below its torque limit and an
+    /// armature, acting in parallel.
     drive: Option<f64>,
     /// Gradients as `[linear1, linear2, angular1, angular2]`.
     gradients: [[Vec3; 4]; 6],
@@ -668,7 +669,7 @@ impl ArticulatedContacts {
                 .and_then(|slot| self.drive_impulses.get_mut(slot))
             {
                 data.velocity_cache
-                    .add_motor_impulse(core::mem::take(impulse));
+                    .add_axis_impulse(core::mem::take(impulse));
             }
         }
     }
@@ -941,9 +942,10 @@ fn collect_rows<J>(
         cache(&mut data).stop_horizon = step;
         joint.prepare_velocity_projection(state, inertia, &mut data, substep);
         let mut gradients = cache(&mut data).gradients;
-        let drive = cache(&mut data).motor_softness().filter(|_| !saturated);
+        let drive = cache(&mut data).axis_softness(saturated);
         if kind == JointKind::Revolute && drive.is_none() {
-            // The free axis is free, or its drive applies a constant torque.
+            // The free axis is free, or only a drive at its limit acts on it,
+            // applying a constant torque.
             gradients[5] = [Vec3::ZERO; 4];
         }
         if gradients.iter().flatten().any(|part| *part != Vec3::ZERO) {

@@ -1259,6 +1259,187 @@ fn a_steered_rover_drives_a_circle() {
     assert!((height - 0.3).abs() < 1e-3, "{height}");
 }
 
+/// A rover of 1156 kg with held brakes on a slope of eight degrees, which falls along -X.
+/// It heads along -Z, turned by `heading` about the normal of the slope.
+/// Each wheel hangs on a sprung slider, the front ones on steered knuckles.
+struct Parked {
+    app: App,
+    hull: Entity,
+    bodies: Vec<Entity>,
+}
+
+/// A brake is a drive towards rest with the largest damping there is, up to its torque.
+fn brake(torque: f32) -> AngularMotor {
+    AngularMotor::new(MotorModel::AccelerationBased {
+        stiffness: 0.0,
+        damping: f32::MAX,
+    })
+    .with_max_torque(torque)
+}
+
+impl Parked {
+    fn new(substeps: u32, heading: f32, torque: f32) -> Self {
+        let mut app = app(substeps);
+        let slope = Quat::from_rotation_z(8f32.to_radians());
+        let frame = slope * Quat::from_rotation_y(heading);
+        let at =
+            |x: f64, y: f64, z: f64| (frame * Vec3::new(x as f32, y as f32, z as f32)).as_dvec3();
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Position(at(0.0, -1.0, 0.0)),
+            Rotation(slope),
+            Collider::cuboid(400.0, 2.0, 400.0),
+            Friction::new(1.0),
+        ));
+        let mut bodies = vec![];
+        let mut part = |app: &mut App, mass: f32, inertia: Vec3, at: RVector| {
+            let part = app
+                .world_mut()
+                .spawn((
+                    RigidBody::Dynamic,
+                    Position(at),
+                    Rotation(frame),
+                    Mass(mass),
+                    AngularInertia::new(inertia),
+                    CenterOfMass(Vec3::ZERO),
+                ))
+                .id();
+            bodies.push(part);
+            part
+        };
+        let hull = part(
+            &mut app,
+            1000.0,
+            Vec3::new(1030.0, 1350.0, 340.0),
+            at(0.0, 1.05, 0.0),
+        );
+        for (x, z) in [(-1.0, -1.225), (1.0, -1.225), (-1.0, 1.225), (1.0, 1.225)] {
+            let place = at(x, 0.4, z);
+            let mount = Vec3::new(x as f32, -0.65, z as f32);
+            let (carrier, anchor) = if z < 0.0 {
+                let knuckle = part(&mut app, 18.0, Vec3::splat(0.35), place);
+                app.world_mut().spawn(
+                    RevoluteJoint::new(hull, knuckle)
+                        .with_hinge_axis(Vec3::Y)
+                        .with_local_anchor1(mount)
+                        .with_angle_limits(-0.52, 0.52)
+                        .with_motor(AngularMotor::new(MotorModel::DEFAULT)),
+                );
+                (knuckle, Vec3::ZERO)
+            } else {
+                (hull, mount)
+            };
+            let slide = part(&mut app, 5.0, Vec3::splat(0.5), place);
+            app.world_mut().spawn(
+                PrismaticJoint::new(carrier, slide)
+                    .with_slider_axis(Vec3::Y)
+                    .with_local_anchor1(anchor)
+                    .with_limits(-0.7, 0.35)
+                    .with_motor(
+                        LinearMotor::new(MotorModel::ForceBased {
+                            stiffness: 15_000.0,
+                            damping: 3_000.0,
+                        })
+                        .with_max_force(12_000.0),
+                    ),
+            );
+            let wheel = part(&mut app, 25.0, Vec3::new(6.8, 1.2, 1.2), place);
+            app.world_mut().entity_mut(wheel).insert(Friction::new(1.0));
+            app.world_mut().spawn((
+                ChildOf(wheel),
+                Collider::cylinder(0.4, 0.3),
+                ColliderDensity(0.0),
+                Transform::from_rotation(Quat::from_rotation_z(-core::f32::consts::FRAC_PI_2)),
+            ));
+            app.world_mut().spawn(
+                RevoluteJoint::new(slide, wheel)
+                    .with_hinge_axis(Vec3::X)
+                    .with_motor(brake(torque)),
+            );
+        }
+        Self { app, hull, bodies }
+    }
+
+    /// The fastest linear and angular speed of any body.
+    fn speeds(&self) -> [f32; 2] {
+        let speeds = self.bodies.iter().map(|body| {
+            let body = self.app.world().entity(*body);
+            let v = body.get::<LinearVelocity>().unwrap().0.length();
+            [v, body.get::<AngularVelocity>().unwrap().0.length()]
+        });
+        speeds.fold([0.0; 2], |a, b| [a[0].max(b[0]), a[1].max(b[1])])
+    }
+}
+
+/// A rover with held brakes comes to rest on a slope and sleeps where it stands. Kept
+/// awake, it stays there as well.
+#[test]
+fn a_braked_rover_rests_on_a_slope() {
+    let across = [8, 64].map(|substeps| (substeps, 0.0));
+    let along = [8, 64].map(|substeps| (substeps, core::f32::consts::FRAC_PI_2));
+    let cases = across.into_iter().chain(along);
+    for (substeps, heading, awake) in
+        cases.flat_map(|(substeps, heading)| [false, true].map(|awake| (substeps, heading, awake)))
+    {
+        let mut parked = Parked::new(substeps, heading, 1500.0);
+        if awake {
+            let hull = parked.hull;
+            parked
+                .app
+                .world_mut()
+                .entity_mut(hull)
+                .insert(SleepingDisabled);
+        }
+        let mut asleep = None;
+        let (mut start, mut drift) = (RVector::ZERO, 0.0f64);
+        let [mut linear, mut angular] = [0.0f32; 2];
+        for tick in 0..1200 {
+            parked.app.update();
+            let hull = parked.app.world().entity(parked.hull);
+            if asleep.is_none() && hull.contains::<Sleeping>() {
+                asleep = Some(tick);
+            }
+            let at = hull.get::<Position>().unwrap().0;
+            if tick == 600 {
+                start = at;
+            } else if tick > 600 {
+                drift = drift.max((at - start).length());
+                let [v, w] = parked.speeds();
+                linear = linear.max(v);
+                angular = angular.max(w);
+            }
+        }
+        println!(
+            "PARKED substeps={substeps} heading={heading:.1} awake={awake} asleep={asleep:?} drift={:.5} mm v={linear:.1e} w={angular:.1e}",
+            drift * 1e3,
+        );
+        assert_eq!(asleep.is_some_and(|tick| tick < 300), !awake);
+        assert!(drift < 2e-3);
+        assert!(!awake || linear < 1e-3 && angular < 1e-3);
+    }
+}
+
+/// A brake that is too weak for the slope takes its full torque from the fall and no more.
+#[test]
+fn a_weak_brake_lets_a_rover_roll() {
+    for substeps in [8, 64] {
+        let mut parked = Parked::new(substeps, core::f32::consts::FRAC_PI_2, 10.0);
+        let speed = |parked: &Parked| {
+            let hull = parked.app.world().entity(parked.hull);
+            f64::from(hull.get::<LinearVelocity>().unwrap().0.length())
+        };
+        run(&mut parked.app, 4.0);
+        let start = speed(&parked);
+        run(&mut parked.app, 4.0);
+        let measured = (speed(&parked) - start) / 4.0;
+        let (mass, radius) = (1156.0, 0.4);
+        let push = mass * G * 8f64.to_radians().sin() - 4.0 * 10.0 / radius;
+        let exact = push / (mass + 4.0 * 6.8 / (radius * radius));
+        println!("ROLLING substeps={substeps} measured={measured:.5} exact={exact:.5}");
+        assert!((measured / exact - 1.0).abs() < 0.02);
+    }
+}
+
 /// Run with `--ignored --nocapture --test-threads=1` on an idle computer.
 #[test]
 #[ignore = "a measurement, not a verdict"]

@@ -219,6 +219,19 @@ impl Axis {
             .unwrap_or_else(|| self.drive.map_or(0.0, |drive| drive.impulse(velocity)))
     }
 
+    /// Impulse that the drive's law asks for over the substep, after a solve gave the axis
+    /// row `solved`.
+    ///
+    /// A brake is so stiff that it misses its target by less than the axis velocity
+    /// resolves. The velocity then says nothing about its impulse, but the row does.
+    fn demand(&self, drive: &AxisDrive, solved: f64) -> f64 {
+        let (stiffness, momentum) = self.rotor.map_or((0.0, 0.0), |(softness, momentum)| {
+            (1.0 / softness, momentum)
+        });
+        (self.driven + solved + stiffness * drive.target - momentum)
+            / (1.0 + drive.softness * stiffness)
+    }
+
     /// The state in which a contact finds the axis.
     fn state(&self) -> AxisState {
         if matches!(self.stop, StopState::Engaged { .. }) {
@@ -565,7 +578,7 @@ impl DrivenTree {
                 StopState::Free | StopState::Released => {
                     let velocity = joint.axis_velocity(&self.bodies, solver_bodies);
                     if let Some(drive) = axis.drive.filter(|_| axis.clamped.is_none()) {
-                        let demand = (drive.target - velocity) / drive.softness;
+                        let demand = axis.demand(&drive, joint.impulse[joint.axis_index()]);
                         if demand.abs() > drive.cap {
                             axis.clamped = Some(drive.cap.copysign(demand));
                         }
@@ -628,14 +641,20 @@ impl DrivenTree {
             if joint.kind != JointKind::Fixed {
                 let row = joint.axis_index();
                 let mut stop = joint.row.released;
-                if matches!(joint.axis.stop, StopState::Engaged { .. }) {
+                let engaged = matches!(joint.axis.stop, StopState::Engaged { .. });
+                joint.axis.driven = match (joint.axis.drive, joint.axis.clamped) {
+                    (Some(drive), None) if !engaged => {
+                        joint.axis.demand(&drive, joint.impulse[row])
+                    }
+                    _ => joint.axis.drive_impulse(velocity),
+                };
+                if engaged {
                     stop = joint.impulse[row];
                     impulse[row] = 0.0;
                 }
                 impulse[row] += joint.row.known as f32;
                 joint.stop_report += stop as f32;
                 joint.axis.stopped += stop;
-                joint.axis.driven = joint.axis.drive_impulse(velocity);
                 if let Some((softness, momentum)) = &mut joint.axis.rotor {
                     // The rotor is geared rigidly to the joint: it turns with the axis.
                     *momentum = velocity / *softness;

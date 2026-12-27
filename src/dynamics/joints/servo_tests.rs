@@ -1,0 +1,820 @@
+//! Position drives of revolute joints, judged against exact statics.
+//!
+//! Gravity acts along -Y and every hinge turns about Z, so the mechanisms stay in a
+//! plane. A mechanism at rest carries exactly its gravity moment at each hinge, and
+//! a spring drive carries `stiffness * angle`. Their ratio is the softness that the
+//! solver adds to the drive: 1 is exact.
+
+use core::time::Duration;
+
+use bevy::{
+    ecs::schedule::{LogLevel, ScheduleBuildSettings},
+    mesh::MeshPlugin,
+    prelude::*,
+    time::TimeUpdateStrategy,
+};
+
+use crate::prelude::*;
+
+const HZ: f64 = 60.0;
+const G: f64 = 1.62;
+const HALF: f64 = 0.125;
+
+fn app(substeps: u32) -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        PhysicsPlugins::default(),
+        TransformPlugin,
+        AssetPlugin::default(),
+        bevy::diagnostic::DiagnosticsPlugin,
+        MeshPlugin,
+    ));
+    let step = Duration::from_secs_f64(1.0 / HZ);
+    app.insert_resource(SubstepCount(substeps))
+        .insert_resource(Gravity(Vec3::NEG_Y * G as f32))
+        .insert_resource(Time::<Fixed>::from_duration(step))
+        .insert_resource(TimeUpdateStrategy::ManualDuration(step));
+    app.edit_schedule(SubstepSchedule, |schedule| {
+        schedule.set_build_settings(ScheduleBuildSettings {
+            ambiguity_detection: LogLevel::Error,
+            ..default()
+        });
+    });
+    app.finish();
+    app
+}
+
+fn body(app: &mut App, mass: f32, inertia: f32, at: RVector) -> Entity {
+    app.world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Position(at),
+            Mass(mass),
+            AngularInertia::new(Vec3::splat(inertia)),
+            CenterOfMass(Vec3::ZERO),
+            SleepingDisabled,
+        ))
+        .id()
+}
+
+fn anchor(app: &mut App, at: RVector) -> Entity {
+    app.world_mut()
+        .spawn((RigidBody::Static, Position(at)))
+        .id()
+}
+
+fn spring(stiffness: f64, damping: f64) -> AngularMotor {
+    AngularMotor::new(MotorModel::ForceBased {
+        stiffness: stiffness as f32,
+        damping: damping as f32,
+    })
+}
+
+struct Chain {
+    links: Vec<Entity>,
+    joints: Vec<Entity>,
+    stiffness: Vec<f64>,
+}
+
+/// The chains of LunCoSim's `pendulum_reference`: horizontal links of 0.25 m and
+/// 1 kg. Stiffness and damping grow with the square of the number of carried links.
+fn chain(
+    app: &mut App,
+    count: usize,
+    edit: impl Fn(usize, RevoluteJoint) -> RevoluteJoint,
+) -> Chain {
+    let mut previous = anchor(app, RVector::ZERO);
+    let (mut links, mut joints, mut stiffness) = (vec![], vec![], vec![]);
+    for index in 0..count {
+        let link = body(app, 1.0, 0.01, RVector::X * (HALF * (2 * index + 1) as f64));
+        let carried = ((count - index) * (count - index)) as f64;
+        let k = (0.125 * carried).to_degrees();
+        let c = (0.02 * carried).to_degrees();
+        let first = if index == 0 { 0.0 } else { HALF as f32 };
+        let joint = RevoluteJoint::new(previous, link)
+            .with_local_anchor1(Vec3::X * first)
+            .with_local_anchor2(Vec3::NEG_X * HALF as f32)
+            .with_motor(spring(k, c));
+        joints.push(
+            app.world_mut()
+                .spawn((edit(index, joint), JointForces::new()))
+                .id(),
+        );
+        links.push(link);
+        stiffness.push(k);
+        previous = link;
+    }
+    Chain {
+        links,
+        joints,
+        stiffness,
+    }
+}
+
+fn pitch(app: &App, body: Entity) -> f64 {
+    let along = app.world().get::<Rotation>(body).unwrap().0 * Vec3::X;
+    f64::from(along.y).atan2(f64::from(along.x))
+}
+
+struct Sample {
+    /// Joint angles.
+    angles: Vec<f64>,
+    /// Gravity moment at each hinge, from the body poses alone.
+    moments: Vec<f64>,
+    /// Reported drive torque.
+    torques: Vec<f64>,
+    /// Spring law at the measured angle, over the gravity moment.
+    softness: Vec<f64>,
+    speed: f64,
+}
+
+fn sample(app: &App, chain: &Chain) -> Sample {
+    let pitches: Vec<f64> = chain.links.iter().map(|link| pitch(app, *link)).collect();
+    let positions: Vec<f64> = chain
+        .links
+        .iter()
+        .map(|link| app.world().get::<Position>(*link).unwrap().0.x)
+        .collect();
+    let count = pitches.len();
+    let angles: Vec<f64> = (0..count)
+        .map(|i| pitches[i] - if i == 0 { 0.0 } else { pitches[i - 1] })
+        .collect();
+    let moments: Vec<f64> = (0..count)
+        .map(|i| {
+            let hinge = positions[i] - HALF * pitches[i].cos();
+            (i..count).map(|j| G * (positions[j] - hinge)).sum()
+        })
+        .collect();
+    Sample {
+        torques: chain
+            .joints
+            .iter()
+            .map(|joint| {
+                f64::from(
+                    app.world()
+                        .get::<JointForces>(*joint)
+                        .unwrap()
+                        .motor_force(),
+                )
+            })
+            .collect(),
+        softness: (0..count)
+            .map(|i| -chain.stiffness[i] * angles[i] / moments[i])
+            .collect(),
+        speed: chain
+            .links
+            .iter()
+            .map(|link| f64::from(app.world().get::<LinearVelocity>(*link).unwrap().0.length()))
+            .fold(0.0, f64::max),
+        angles,
+        moments,
+    }
+}
+
+/// Joint angles at which every spring carries its gravity moment exactly.
+fn exact_sag(stiffness: &[f64]) -> Vec<f64> {
+    let count = stiffness.len();
+    let mut angles = vec![0.0; count];
+    for _ in 0..200 {
+        let mut pitch = 0.0;
+        let mut hinge = 0.0;
+        let (mut hinges, mut centres) = (vec![], vec![]);
+        for angle in &angles {
+            pitch += angle;
+            hinges.push(hinge);
+            centres.push(hinge + HALF * f64::cos(pitch));
+            hinge += 2.0 * HALF * f64::cos(pitch);
+        }
+        for i in 0..count {
+            let moment: f64 = (i..count).map(|j| G * (centres[j] - hinges[i])).sum();
+            angles[i] = -moment / stiffness[i];
+        }
+    }
+    angles
+}
+
+fn run(app: &mut App, seconds: f64) {
+    for _ in 0..(seconds * HZ).round() as usize {
+        app.update();
+    }
+}
+
+/// Every hinge of a chain at rest holds its gravity moment at the authored stiffness,
+/// whatever the substep count and however many links it carries.
+#[test]
+fn chains_hold_their_load_at_the_authored_stiffness() {
+    for count in [1, 2, 7] {
+        for substeps in [8, 64] {
+            let mut app = app(substeps);
+            let chain = chain(&mut app, count, |_, joint| joint);
+            run(&mut app, 30.0);
+            let s = sample(&app, &chain);
+            let exact = exact_sag(&chain.stiffness);
+            let softness = s.softness.iter().copied().fold(0.0, f64::max);
+            let torque = (0..count)
+                .map(|i| (s.torques[i] - s.moments[i]).abs() / s.moments[i])
+                .fold(0.0, f64::max);
+            println!(
+                "SERVO links={count} substeps={substeps} root={:.3} mrad exact={:.3} mrad softness root={:.4} max={softness:.4} torque_err={torque:.5} speed={:.1e}",
+                -s.angles[0] * 1e3,
+                -exact[0] * 1e3,
+                s.softness[0],
+                s.speed,
+            );
+            assert!(s.speed < 1e-4, "{count} links do not rest: {}", s.speed);
+            for i in 0..count {
+                assert!(-exact[i] > 0.02, "the load must bend the drive");
+                assert!(
+                    (s.angles[i] - exact[i]).abs() < 1e-4,
+                    "joint {i} of {count}"
+                );
+                assert!((s.softness[i] - 1.0).abs() < 0.01, "joint {i} of {count}");
+            }
+            assert!(
+                torque < 0.01,
+                "{count} links: reported torque is {torque} off"
+            );
+        }
+    }
+}
+
+/// Gains per unit of inertia scale with the two bodies of the joint, not with the load.
+/// An armature stores momentum and carries no static load.
+#[test]
+fn normalized_drives_and_armatures_hold_their_load() {
+    let inverse_inertia = 100.0;
+    for (model, stiffness) in [
+        (
+            MotorModel::AccelerationBased {
+                stiffness: 1500.0,
+                damping: 60.0,
+            },
+            1500.0 / inverse_inertia,
+        ),
+        (
+            MotorModel::SpringDamper {
+                frequency: 5.0,
+                damping_ratio: 1.0,
+            },
+            (core::f64::consts::TAU * 5.0).powi(2) / inverse_inertia,
+        ),
+    ] {
+        for armature in [0.0, 0.1] {
+            let mut app = app(8);
+            let mut chain = chain(&mut app, 1, |_, joint| {
+                joint
+                    .with_motor(AngularMotor::new(model))
+                    .with_armature(armature)
+            });
+            chain.stiffness = vec![stiffness];
+            run(&mut app, 20.0);
+            let s = sample(&app, &chain);
+            assert!(s.angles[0] < -5e-3);
+            assert!(
+                (s.softness[0] - 1.0).abs() < 0.01,
+                "{model:?}: {}",
+                s.softness[0]
+            );
+            assert!((s.torques[0] / s.moments[0] - 1.0).abs() < 0.01);
+        }
+    }
+}
+
+/// The torque limit bounds what a drive holds. A drive with a zero limit does nothing,
+/// also when another drive of the mechanism works.
+#[test]
+fn torque_limits_bound_a_drive_in_a_chain() {
+    let fall = |cap: Option<f32>| {
+        let mut app = app(8);
+        let chain = chain(&mut app, 3, |index, joint| match (index, cap) {
+            (0, Some(cap)) => {
+                let motor = joint.motor.with_max_torque(cap);
+                joint.with_motor(motor)
+            }
+            (0, None) => {
+                let mut motor = joint.motor;
+                motor.set_enabled(false);
+                joint.with_motor(motor)
+            }
+            _ => joint,
+        });
+        let mut most: f64 = 0.0;
+        for _ in 0..30 {
+            app.update();
+            most = most.max(sample(&app, &chain).torques[0]);
+        }
+        (pitch(&app, chain.links[0]), most)
+    };
+    let (free, _) = fall(None);
+    let (zero, none) = fall(Some(0.0));
+    let (limited, most) = fall(Some(0.5));
+    let (held, full) = fall(Some(100.0));
+    assert!(free < -0.3, "an undriven chain falls: {free}");
+    assert!(
+        (zero - free).abs() < 1e-4 && none == 0.0,
+        "{zero} {free} {none}"
+    );
+    assert!(limited < -0.1 && limited > free, "{limited}");
+    assert!(most > 0.499 && most < 0.5 + 1e-5, "{most}");
+    assert!(held > -0.1 && full > 1.5, "{held} {full}");
+}
+
+/// Drive a body in free space about its own centre with a spring, and compare the
+/// motion with the damped oscillator.
+fn oscillator_error(substeps: u32, stiffness: f64, damping: f64) -> f64 {
+    let mut app = app(substeps);
+    app.insert_resource(Gravity(Vec3::ZERO));
+    let base = anchor(&mut app, RVector::ZERO);
+    // A pendulum: the inertia about the hinge is 0.01 + 1 * 0.125^2.
+    let link = body(&mut app, 1.0, 0.01, RVector::X * HALF);
+    app.world_mut().spawn(
+        RevoluteJoint::new(base, link)
+            .with_local_anchor2(Vec3::NEG_X * HALF as f32)
+            .with_motor(spring(stiffness, damping).with_target_position(0.1)),
+    );
+    let inertia = 0.01 + HALF * HALF;
+    let decay = damping / (2.0 * inertia);
+    let frequency = (stiffness / inertia - decay * decay).sqrt();
+    let start = 1.0 / HZ;
+    app.update();
+    let first = pitch(&app, link);
+    let mut worst: f64 = 0.0;
+    // The first update may or may not step, so align the clock with the first motion.
+    let mut time = if first == 0.0 { 0.0 } else { start };
+    for _ in 0..60 {
+        app.update();
+        time += start;
+        let exact = 0.1
+            * (1.0
+                - (-decay * time).exp()
+                    * ((frequency * time).cos() + decay / frequency * (frequency * time).sin()));
+        worst = worst.max((pitch(&app, link) - exact).abs() / 0.1);
+    }
+    worst
+}
+
+/// The authored damping and stiffness set the motion: the error is that of the implicit
+/// substep, and shrinks with it.
+#[test]
+fn a_driven_pendulum_follows_the_damped_oscillator() {
+    for (stiffness, damping, limit) in [(4.0, 0.1, 0.05), (4.0, 0.4, 0.02), (40.0, 1.0, 0.05)] {
+        let [coarse, fine] = [8, 64].map(|substeps| oscillator_error(substeps, stiffness, damping));
+        println!("OSCILLATOR k={stiffness} c={damping} 8: {coarse:.4} 64: {fine:.4}");
+        assert!(coarse < limit, "{coarse}");
+        assert!(fine < 0.2 * coarse, "{coarse} {fine}");
+    }
+}
+
+/// A spring that presses a link against its hinge limit rests on it.
+#[test]
+fn a_drive_rests_on_the_limit_it_presses() {
+    for (stiffness, damping) in [(50.0, 5.0), (1000.0, 20.0)] {
+        let mut app = app(8);
+        let base = anchor(&mut app, RVector::ZERO);
+        let link = body(&mut app, 1.0, 0.01, RVector::X * HALF);
+        app.world_mut().spawn(
+            RevoluteJoint::new(base, link)
+                .with_local_anchor2(Vec3::NEG_X * HALF as f32)
+                .with_angle_limits(-0.2, 0.2)
+                .with_motor(spring(stiffness, damping).with_target_position(1.0)),
+        );
+        run(&mut app, 3.0);
+        let mut speed: f32 = 0.0;
+        let mut angle: f64 = 0.0;
+        for _ in 0..60 {
+            app.update();
+            speed = speed.max(app.world().get::<AngularVelocity>(link).unwrap().0.length());
+            angle = angle.max(pitch(&app, link));
+        }
+        println!("LIMIT k={stiffness} c={damping} angle={angle:.5} speed={speed:.2e}");
+        assert!((angle - 0.2).abs() < 1e-3, "{angle}");
+        assert!(speed < 1e-3, "{speed}");
+    }
+}
+
+/// A four-bar parallelogram held by one spring at a ground hinge. Exact: the moment of
+/// all three bars about the drive angle, `k q = G (m a + m a + m 2a) cos q`.
+fn four_bar_softness(substeps: u32, floating: bool) -> f64 {
+    let mut app = app(substeps);
+    let bar = 2.0 * HALF;
+    let ground = anchor(&mut app, RVector::ZERO);
+    // A floating frame closes the loop between bodies that all can move.
+    let frame = if floating {
+        let frame = body(&mut app, 5.0, 0.2, RVector::ZERO);
+        app.world_mut().spawn(FixedJoint::new(ground, frame));
+        frame
+    } else {
+        ground
+    };
+    let lower = body(&mut app, 1.0, 0.01, RVector::X * HALF);
+    let upper = body(&mut app, 1.0, 0.01, RVector::new(HALF, bar, 0.0));
+    let coupler = body(&mut app, 1.0, 0.01, RVector::new(bar, HALF, 0.0));
+    let (k, c) = (28.0, 4.0);
+    let half = HALF as f32;
+    app.world_mut().spawn(
+        RevoluteJoint::new(frame, lower)
+            .with_local_anchor2(Vec3::NEG_X * half)
+            .with_motor(spring(k, c)),
+    );
+    app.world_mut().spawn(
+        RevoluteJoint::new(frame, upper)
+            .with_local_anchor1(Vec3::Y * bar as f32)
+            .with_local_anchor2(Vec3::NEG_X * half),
+    );
+    for (link, side) in [(lower, -half), (upper, half)] {
+        app.world_mut().spawn(
+            RevoluteJoint::new(link, coupler)
+                .with_local_anchor1(Vec3::X * half)
+                .with_local_anchor2(Vec3::Y * side),
+        );
+    }
+    run(&mut app, 30.0);
+    let q = -pitch(&app, lower);
+    k * q / (G * (HALF + HALF + bar) * q.cos())
+}
+
+/// The joint that closes a loop is left to the passes after the solve. It carries no
+/// load the others cannot, so the drive still holds at its stiffness.
+#[test]
+fn a_drive_holds_a_closed_loop() {
+    for floating in [false, true] {
+        for substeps in [8, 64] {
+            let softness = four_bar_softness(substeps, floating);
+            println!("FOURBAR floating={floating} substeps={substeps} softness={softness:.4}");
+            assert!((softness - 1.0).abs() < 0.01, "{softness}");
+        }
+    }
+}
+
+/// A 200 kg hull on four trailing arms, each held by a spring and standing on a ball
+/// foot of 5 kg.
+fn trailing_arms(app: &mut App, friction: f32, tilt: f32) -> (Entity, Vec<Entity>) {
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Position(RVector::NEG_Y),
+        Collider::cuboid(400.0, 2.0, 400.0),
+        Friction::new(friction),
+    ));
+    app.insert_resource(Gravity(
+        Quat::from_rotation_z(tilt) * (Vec3::NEG_Y * G as f32),
+    ));
+    let hull = body(app, 200.0, 40.0, RVector::Y * 0.2);
+    let mut arms = vec![];
+    for (x, z) in [(0.8, 0.6), (0.8, -0.6), (-0.8, 0.6), (-0.8, -0.6)] {
+        // Arms point outward, so that horizontal friction cancels between the ends.
+        let out = f64::signum(x);
+        let arm = body(app, 2.0, 0.05, RVector::new(x + 0.2 * out, 0.2, z));
+        let foot = body(app, 5.0, 0.08, RVector::new(x + 0.4 * out, 0.2, z));
+        app.world_mut()
+            .entity_mut(foot)
+            .insert((Collider::sphere(0.2), Friction::new(friction)));
+        app.world_mut().spawn(
+            RevoluteJoint::new(hull, arm)
+                .with_local_anchor1(Vec3::new(x as f32, 0.0, z as f32))
+                .with_local_anchor2(Vec3::X * (-0.2 * out) as f32)
+                .with_motor(spring(800.0, 60.0)),
+        );
+        app.world_mut()
+            .spawn(FixedJoint::new(arm, foot).with_local_anchor1(Vec3::X * (0.2 * out) as f32));
+        arms.push(arm);
+    }
+    (hull, arms)
+}
+
+/// Contacts carry through the drives: without friction each spring holds its share of
+/// the hull at its stiffness.
+#[test]
+fn sprung_arms_carry_a_hull_at_the_authored_stiffness() {
+    let mut app = app(8);
+    let (_, arms) = trailing_arms(&mut app, 0.0, 0.0);
+    run(&mut app, 20.0);
+    for arm in arms {
+        let q = pitch(&app, arm).abs();
+        // The foot's contact is 0.4 m out; the arm and the foot hang on it.
+        let hull = 200.0 / 4.0 * G * 0.4 * q.cos();
+        let moment = hull + 2.0 * G * 0.2 * q.cos();
+        println!("ARM q={q:.5} softness={:.4}", 800.0 * q / moment);
+        assert!((800.0 * q / moment - 1.0).abs() < 0.01, "{q}");
+    }
+}
+
+/// Friction still bounds the same contacts: the hull holds a slope inside the cone and
+/// slides outside it.
+#[test]
+fn sprung_arms_hold_a_slope_inside_the_friction_cone() {
+    let slide = |friction: f32| {
+        let mut app = app(8);
+        let (hull, _) = trailing_arms(&mut app, friction, 0.2);
+        run(&mut app, 3.0);
+        let start = app.world().get::<Position>(hull).unwrap().0.x;
+        run(&mut app, 5.0);
+        (app.world().get::<Position>(hull).unwrap().0.x - start).abs()
+    };
+    let (held, sliding) = (slide(0.8), slide(0.1));
+    println!("SLOPE held={held:.6} sliding={sliding:.3}");
+    assert!(held < 2e-3, "{held}");
+    // The feet cannot roll: a = g (sin - mu cos).
+    let a = G * (0.2f64.sin() - 0.1 * 0.2f64.cos());
+    let expected = a * (8.0f64.powi(2) - 3.0f64.powi(2)) / 2.0;
+    assert!(
+        (sliding / expected - 1.0).abs() < 0.1,
+        "{sliding} {expected}"
+    );
+}
+
+/// A slider that rests on its stop carries an arm like the ground does.
+#[test]
+fn a_drive_holds_its_load_from_a_slider_on_its_stop() {
+    let mut app = app(8);
+    let base = anchor(&mut app, RVector::ZERO);
+    let carriage = body(&mut app, 2.0, 0.05, RVector::ZERO);
+    let link = body(&mut app, 1.0, 0.01, RVector::X * HALF);
+    app.world_mut().spawn(
+        PrismaticJoint::new(base, carriage)
+            .with_slider_axis(Vec3::Y)
+            .with_limits(0.0, 0.5),
+    );
+    app.world_mut().spawn(
+        RevoluteJoint::new(carriage, link)
+            .with_local_anchor2(Vec3::NEG_X * HALF as f32)
+            .with_motor(spring(8.0, 1.0)),
+    );
+    run(&mut app, 20.0);
+    let q = -pitch(&app, link);
+    let softness = 8.0 * q / (G * HALF * q.cos());
+    println!("STOP softness={softness:.4}");
+    assert!((softness - 1.0).abs() < 0.01, "{softness}");
+}
+
+/// Undamped springs may lose energy to the implicit substep, but never gain any.
+#[test]
+fn undamped_springs_add_no_energy() {
+    let mut app = app(8);
+    let chain = chain(&mut app, 7, |index, joint| {
+        let carried = ((7 - index) * (7 - index)) as f64;
+        joint.with_motor(spring((0.125 * carried).to_degrees(), 0.0))
+    });
+    let energy = |app: &App| -> f64 {
+        let angles = sample(app, &chain).angles;
+        let springs: f64 = (0..7)
+            .map(|i| 0.5 * chain.stiffness[i] * angles[i] * angles[i])
+            .sum();
+        let bodies: f64 = chain
+            .links
+            .iter()
+            .map(|link| {
+                let entity = app.world().entity(*link);
+                let v = f64::from(entity.get::<LinearVelocity>().unwrap().0.length());
+                let w = f64::from(entity.get::<AngularVelocity>().unwrap().0.length());
+                G * entity.get::<Position>().unwrap().0.y + 0.5 * v * v + 0.5 * 0.01 * w * w
+            })
+            .sum();
+        springs + bodies
+    };
+    let (mut most, mut moved) = (f64::MIN, 0.0f64);
+    for _ in 0..1200 {
+        app.update();
+        most = most.max(energy(&app));
+        moved = moved.max(-pitch(&app, chain.links[6]));
+    }
+    println!(
+        "ENERGY most={most:.2e} moved={moved:.3} end={:.3}",
+        energy(&app)
+    );
+    assert!(moved > 0.1, "{moved}");
+    assert!(most < 2e-3, "{most}");
+}
+
+/// Links of half a kilogram hold a load two hundred times heavier.
+#[test]
+fn light_links_hold_a_heavy_load() {
+    let mut app = app(8);
+    let chain = chain(&mut app, 3, |_, joint| {
+        joint.with_motor(spring(20_000.0, 2_000.0))
+    });
+    for link in &chain.links[..2] {
+        app.world_mut()
+            .entity_mut(*link)
+            .insert((Mass(0.5), AngularInertia::new(Vec3::splat(0.003))));
+    }
+    app.world_mut()
+        .entity_mut(chain.links[2])
+        .insert((Mass(100.0), AngularInertia::new(Vec3::splat(2.0))));
+    run(&mut app, 20.0);
+    let q = -pitch(&app, chain.links[0]);
+    let load = 100.0 * G * 5.0 * HALF + 0.5 * G * (3.0 + 1.0) * HALF;
+    println!("HEAVY softness={:.4}", 20_000.0 * q / load);
+    assert!((20_000.0 * q / load - 1.0).abs() < 0.01, "{q}");
+}
+
+/// Not a verdict: slider drives are solved from their two bodies alone. Prints how soft
+/// an offset sprung slider is, and a hinge drive that rides on one.
+#[test]
+#[ignore = "a measurement, not a verdict"]
+fn sprung_slider_table() {
+    for substeps in [8, 64] {
+        let mut app = app(substeps);
+        let base = anchor(&mut app, RVector::ZERO);
+        let carriage = body(&mut app, 2.0, 0.05, RVector::X * 0.3);
+        let link = body(&mut app, 1.0, 0.01, RVector::X * (0.3 + HALF));
+        app.world_mut().spawn(
+            PrismaticJoint::new(base, carriage)
+                .with_slider_axis(Vec3::Y)
+                .with_local_anchor2(Vec3::NEG_X * 0.3)
+                .with_motor(LinearMotor::new(MotorModel::ForceBased {
+                    stiffness: 300.0,
+                    damping: 40.0,
+                })),
+        );
+        app.world_mut().spawn(
+            RevoluteJoint::new(carriage, link)
+                .with_local_anchor2(Vec3::NEG_X * HALF as f32)
+                .with_motor(spring(8.0, 1.0)),
+        );
+        run(&mut app, 30.0);
+        let q = -pitch(&app, link);
+        let slide = -app.world().get::<Position>(carriage).unwrap().0.y;
+        println!(
+            "SLIDER substeps={substeps} slider={:.4} hinge={:.4}",
+            300.0 * slide / (3.0 * G),
+            8.0 * q / (G * HALF * q.cos()),
+        );
+    }
+}
+
+/// The same mechanism gives the same bits, run after run and however the joints are
+/// packed in memory.
+#[test]
+fn driven_mechanisms_repeat_bit_for_bit() {
+    #[derive(Component)]
+    struct Marker;
+    let run_once = |repack: bool| {
+        let mut app = app(8);
+        let (hull, arms) = trailing_arms(&mut app, 0.5, 0.1);
+        let chain = chain(&mut app, 7, |index, joint| {
+            let motor = joint
+                .motor
+                .with_max_torque(if index == 2 { 1.0 } else { 50.0 });
+            joint.with_motor(motor)
+        });
+        if repack {
+            for joint in [chain.joints[4], chain.joints[1]] {
+                app.world_mut().entity_mut(joint).insert(Marker);
+                app.world_mut().entity_mut(joint).remove::<Marker>();
+            }
+        }
+        run(&mut app, 3.0);
+        arms.into_iter()
+            .chain([hull])
+            .chain(chain.links)
+            .map(|body| {
+                let entity = app.world().entity(body);
+                (
+                    entity
+                        .get::<Position>()
+                        .unwrap()
+                        .0
+                        .to_array()
+                        .map(f64::to_bits),
+                    entity
+                        .get::<Rotation>()
+                        .unwrap()
+                        .0
+                        .to_array()
+                        .map(f32::to_bits),
+                    entity
+                        .get::<LinearVelocity>()
+                        .unwrap()
+                        .0
+                        .to_array()
+                        .map(f32::to_bits),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = run_once(false);
+    assert_eq!(run_once(false), first);
+    assert_eq!(run_once(true), first);
+}
+
+/// A 300 kg chassis on four driven wheels, each on a steered 5 kg knuckle: 9 bodies,
+/// 8 joints and 4 contacts.
+struct Rover {
+    chassis: Entity,
+    knuckles: Vec<Entity>,
+    wheels: Vec<Entity>,
+}
+
+fn rover(app: &mut App, at: RVector, steer: f32, speed: f32) -> Rover {
+    let chassis = body(app, 300.0, 60.0, at + RVector::Y * 0.6);
+    let (mut knuckles, mut wheels) = (vec![], vec![]);
+    for (x, z) in [(0.8, 0.6), (0.8, -0.6), (-0.8, 0.6), (-0.8, -0.6)] {
+        let place = RVector::new(x, 0.3, z);
+        let knuckle = body(app, 5.0, 0.05, at + place);
+        let wheel = body(app, 15.0, 0.5, at + place);
+        app.world_mut()
+            .entity_mut(wheel)
+            .insert((Collider::sphere(0.3), Friction::new(0.8)));
+        app.world_mut().spawn((
+            RevoluteJoint::new(chassis, knuckle)
+                .with_hinge_axis(Vec3::Y)
+                .with_local_anchor1(Vec3::new(x as f32, -0.3, z as f32))
+                .with_motor(
+                    spring(4000.0, 200.0)
+                        .with_target_position(if x > 0.0 { steer } else { 0.0 })
+                        .with_max_torque(400.0),
+                ),
+            JointForces::new(),
+        ));
+        app.world_mut().spawn((
+            RevoluteJoint::new(knuckle, wheel)
+                .with_hinge_axis(Vec3::Z)
+                .with_motor(
+                    spring(0.0, 60.0)
+                        .with_target_velocity(-speed / 0.3)
+                        .with_max_torque(80.0),
+                ),
+            JointForces::new(),
+        ));
+        knuckles.push(knuckle);
+        wheels.push(wheel);
+    }
+    Rover {
+        chassis,
+        knuckles,
+        wheels,
+    }
+}
+
+fn floor(app: &mut App) {
+    app.world_mut().spawn((
+        RigidBody::Static,
+        Position(RVector::NEG_Y),
+        Collider::cuboid(400.0, 2.0, 400.0),
+        Friction::new(0.8),
+    ));
+}
+
+fn yaw(app: &App, body: Entity) -> f64 {
+    let along = app.world().get::<Rotation>(body).unwrap().0 * Vec3::X;
+    f64::from(-along.z).atan2(f64::from(along.x))
+}
+
+/// Steered wheels keep their angle and the rover its speed while it drives a circle.
+#[test]
+fn a_steered_rover_drives_a_circle() {
+    let mut app = app(8);
+    floor(&mut app);
+    let rover = rover(&mut app, RVector::ZERO, 0.3, 1.0);
+    run(&mut app, 6.0);
+    let world = app.world();
+    let steer = yaw(&app, rover.knuckles[0]) - yaw(&app, rover.chassis);
+    println!(
+        "ROVER speed={:.4} yaw_rate={:.4} height={:.5} steer={:.5} wheel_height={:.5}",
+        world
+            .get::<LinearVelocity>(rover.chassis)
+            .unwrap()
+            .0
+            .length(),
+        world.get::<AngularVelocity>(rover.chassis).unwrap().0.y,
+        world.get::<Position>(rover.chassis).unwrap().0.y,
+        steer,
+        world.get::<Position>(rover.wheels[0]).unwrap().0.y,
+    );
+    assert!((steer - 0.3).abs() < 0.005, "{steer}");
+    let rate = world.get::<AngularVelocity>(rover.chassis).unwrap().0.y;
+    assert!(rate > 0.1 && rate < 0.25, "{rate}");
+    let height = world.get::<Position>(rover.wheels[0]).unwrap().0.y;
+    assert!((height - 0.3).abs() < 1e-3, "{height}");
+}
+
+/// Run with `--ignored --nocapture --test-threads=1` on an idle computer.
+#[test]
+#[ignore = "a measurement, not a verdict"]
+fn cost_table() {
+    use std::time::Instant;
+    for (name, rovers, arms) in [("empty", 0, 0), ("rovers", 20, 0), ("arms", 0, 20)] {
+        let mut app = app(8);
+        floor(&mut app);
+        for index in 0..rovers {
+            rover(&mut app, RVector::Z * (4.0 * index as f64), 0.2, 1.0);
+        }
+        for _ in 0..arms {
+            chain(&mut app, 7, |_, joint| joint);
+        }
+        run(&mut app, 1.0);
+        let mut times: Vec<f64> = (0..300)
+            .map(|_| {
+                let start = Instant::now();
+                app.update();
+                start.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        println!(
+            "COST {name}: median {:.0} us, p10 {:.0} us",
+            times[150], times[30]
+        );
+    }
+}

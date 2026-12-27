@@ -222,6 +222,8 @@ mod prismatic;
 mod revolute;
 #[cfg(feature = "3d")]
 mod spherical;
+#[cfg(all(test, feature = "3d", feature = "f64"))]
+mod servo_tests;
 #[cfg(test)]
 mod tests;
 

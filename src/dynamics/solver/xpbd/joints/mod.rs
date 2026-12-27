@@ -2,7 +2,7 @@
 
 mod shared;
 #[cfg(feature = "3d")]
-pub(crate) use shared::VelocityRowCache;
+pub(crate) use shared::{AxisDrive, JointStops, VelocityRowCache};
 pub use shared::{FixedAngleConstraintShared, PointConstraintShared};
 
 mod distance;
@@ -19,6 +19,27 @@ pub use revolute::RevoluteJointSolverData;
 #[cfg(feature = "3d")]
 pub use spherical::SphericalJointSolverData;
 
+/// Stiffness and damping of a motor model, and whether they are accelerations that
+/// scale with the effective mass of the joint's two bodies.
+fn motor_gains(model: crate::prelude::MotorModel) -> (f64, f64, bool) {
+    use crate::prelude::MotorModel;
+    match model {
+        MotorModel::ForceBased { stiffness, damping } => {
+            (f64::from(stiffness), f64::from(damping), false)
+        }
+        MotorModel::AccelerationBased { stiffness, damping } => {
+            (f64::from(stiffness), f64::from(damping), true)
+        }
+        MotorModel::SpringDamper {
+            frequency,
+            damping_ratio,
+        } => {
+            let omega = core::f64::consts::TAU * f64::from(frequency);
+            (omega * omega, 2.0 * f64::from(damping_ratio) * omega, true)
+        }
+    }
+}
+
 /// Positional multiplier for an implicit spring-damper impulse at an already
 /// integrated coordinate. In XPBD, physical impulse is this multiplier / dt.
 fn motor_lagrange(
@@ -29,7 +50,6 @@ fn motor_lagrange(
     max_force: f32,
     dt: f32,
 ) -> f32 {
-    use crate::prelude::MotorModel;
     if inverse_mass == 0.0 || dt == 0.0 || max_force == 0.0 {
         return 0.0;
     }
@@ -37,21 +57,8 @@ fn motor_lagrange(
     // forming the implicit denominator. Solver state and the result remain f32.
     let h = f64::from(dt);
     let w = f64::from(inverse_mass);
-    let (stiffness, damping, mobility) = match model {
-        MotorModel::ForceBased { stiffness, damping } => {
-            (f64::from(stiffness), f64::from(damping), w)
-        }
-        MotorModel::AccelerationBased { stiffness, damping } => {
-            (f64::from(stiffness), f64::from(damping), 1.0)
-        }
-        MotorModel::SpringDamper {
-            frequency,
-            damping_ratio,
-        } => {
-            let omega = core::f64::consts::TAU * f64::from(frequency);
-            (omega * omega, 2.0 * f64::from(damping_ratio) * omega, 1.0)
-        }
-    };
+    let (stiffness, damping, normalized) = motor_gains(model);
+    let mobility = if normalized { 1.0 } else { w };
     let acceleration = mobility
         * (stiffness * f64::from(position_error) + damping * f64::from(velocity_error))
         / (1.0 + mobility * h * (damping + stiffness * h));

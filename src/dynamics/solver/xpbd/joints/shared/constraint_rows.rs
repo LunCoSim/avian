@@ -1,5 +1,5 @@
 use crate::dynamics::solver::solver_body::{SolverBody, SolverBodyInertia};
-use crate::prelude::{AngularMotor, MotorModel};
+use crate::prelude::AngularMotor;
 use bevy::prelude::*;
 
 /// One scalar world-space Jacobian row. Impulse bounds apply to the accumulated
@@ -172,29 +172,73 @@ pub(crate) fn prepare_velocity_rows(
     cache.mass = matrix;
 }
 
-/// Pure velocity drives share the contact relaxation solve. Position springs
-/// remain in XPBD; a velocity drive must have only one impulse owner.
-pub(crate) fn velocity_drive_damping(motor: &AngularMotor) -> Option<f64> {
-    if !motor.enabled {
-        return None;
+/// The law of a hinge drive over one substep, as a compliant row on the hinge axis:
+/// `impulse = (target - axis velocity) / softness`, bounded by `cap`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct AxisDrive {
+    pub(crate) target: f64,
+    pub(crate) softness: f64,
+    pub(crate) cap: f64,
+}
+
+impl AxisDrive {
+    /// The impulse of the drive at an axis velocity.
+    pub(crate) fn impulse(&self, velocity: f64) -> f64 {
+        let impulse = (self.target - velocity) / self.softness;
+        bound_motor_impulse(impulse, self.cap, 0.0)
     }
-    match motor.motor_model {
-        MotorModel::ForceBased {
-            stiffness: 0.0,
-            damping,
+
+    /// The implicit spring-damper of `motor` over a substep that starts at
+    /// `position_error`. `mobility` is the inverse inertia of the joint's two bodies
+    /// about the axis, by which normalized gains are scaled.
+    pub(crate) fn new(
+        motor: &AngularMotor,
+        position_error: f32,
+        mobility: f64,
+        dt: f32,
+    ) -> Option<Self> {
+        let (mut stiffness, mut damping, normalized) = super::super::motor_gains(motor.motor_model);
+        if normalized {
+            stiffness /= mobility;
+            damping /= mobility;
         }
-        | MotorModel::AccelerationBased {
-            stiffness: 0.0,
-            damping,
-        } if damping > 0.0 => Some(f64::from(damping)),
-        _ => None,
+        let h = f64::from(dt);
+        let target_velocity = f64::from(motor.target_velocity);
+        let resistance = damping + stiffness * h;
+        let pull = stiffness * (f64::from(position_error) - h * target_velocity);
+        (motor.enabled && resistance > 0.0 && h > 0.0).then(|| Self {
+            target: target_velocity + pull / resistance,
+            softness: 1.0 / (h * resistance),
+            cap: f64::from(motor.max_torque) * h,
+        })
     }
 }
 
-/// Whether the revolute joint's free axis needs a velocity row: a velocity
-/// drive or an armature acts on it.
-pub(crate) fn velocity_axis_active(motor: &AngularMotor, armature: f32) -> bool {
-    velocity_drive_damping(motor).is_some() || armature_softness(armature).is_some()
+/// The hard limits of a joint's free axis at one pose.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JointStops {
+    /// The axis row as `[linear1, linear2, angular1, angular2]`.
+    pub(crate) gradient: [Vec3; 4],
+    /// How far the joint may still move down and up the axis. Negative beyond a limit.
+    pub(crate) lower: f32,
+    pub(crate) upper: f32,
+}
+
+/// Whether the motor drives the hinge towards an angle.
+pub(crate) fn is_position_drive(motor: &AngularMotor) -> bool {
+    let (stiffness, damping, _) = super::super::motor_gains(motor.motor_model);
+    motor.enabled && motor.max_torque > 0.0 && stiffness > 0.0 && damping >= 0.0
+}
+
+/// Whether the motor only drives the hinge towards a speed.
+pub(crate) fn is_velocity_drive(motor: &AngularMotor) -> bool {
+    let (stiffness, damping, _) = super::super::motor_gains(motor.motor_model);
+    motor.enabled && stiffness == 0.0 && damping > 0.0
+}
+
+/// Whether an armature acts on the hinge axis.
+pub(crate) fn has_armature(armature: f32) -> bool {
+    armature_softness(armature).is_some()
 }
 
 /// Inverse armature inertia, for a finite positive armature.
@@ -202,34 +246,32 @@ fn armature_softness(armature: f32) -> Option<f64> {
     (armature.is_finite() && armature > 0.0).then(|| 1.0 / f64::from(armature))
 }
 
-/// The sixth row is the revolute joint's free axis. A velocity drive and an
+/// The sixth row is the revolute joint's free axis. A drive and an
 /// armature act on it in parallel: each is a soft element of the row, and the
 /// row's softness is their series combination. The drive's torque limit bounds
 /// its own accumulated substep impulse, including every contact/joint pass.
 ///
 /// `axis_velocity` is the row's current velocity. It starts the rotor the first
 /// time the armature takes part; afterwards the rotor keeps its own velocity.
+///
+/// `opened` is a drive whose law this substep has already been solved for its
+/// `initial_impulse`. It resists changes from the current velocity. A drive at its
+/// limit keeps its law, because its torque does not change until the law asks for less.
 pub(crate) fn prepare_velocity_axis(
     cache: &mut VelocityRowCache,
-    motor: &AngularMotor,
+    drive: Option<AxisDrive>,
+    opened: bool,
     armature: f32,
     axis_velocity: f64,
-    dt: f32,
     initial_impulse: f64,
 ) {
     let mobility = cache.mass[5][5];
-    if mobility <= 0.0 || dt <= 0.0 {
+    if mobility <= 0.0 {
         cache.rotor_velocity = None;
         return;
     }
     let rotor = armature_softness(armature);
-    let drive = velocity_drive_damping(motor).map(|mut damping| {
-        if matches!(motor.motor_model, MotorModel::AccelerationBased { .. }) {
-            damping /= mobility;
-        }
-        1.0 / (f64::from(dt) * damping)
-    });
-    let Some(softness) = series_softness(drive, rotor) else {
+    let Some(softness) = series_softness(drive.map(|drive| drive.softness), rotor) else {
         cache.rotor_velocity = None;
         return;
     };
@@ -250,13 +292,25 @@ pub(crate) fn prepare_velocity_axis(
         factor: with_softness(softness),
     });
     cache.rotor_velocity = rotor.map(|_| cache.rotor_velocity.unwrap_or(axis_velocity));
-    cache.motor = drive.map(|softness| VelocityMotor {
-        target: f64::from(motor.target_velocity),
-        cap: f64::from(motor.max_torque) * f64::from(dt),
-        accumulated: initial_impulse,
-        softness,
-        hard_factor: MobileMassFactor::new(hard_mass),
+    cache.motor = drive.map(|drive| {
+        let holds = opened && !is_saturated(initial_impulse, drive.cap);
+        VelocityMotor {
+            target: if holds {
+                axis_velocity + drive.softness * initial_impulse
+            } else {
+                drive.target
+            },
+            cap: drive.cap,
+            accumulated: initial_impulse,
+            softness: drive.softness,
+            hard_factor: MobileMassFactor::new(hard_mass),
+            holds,
+        }
     });
+}
+
+fn is_saturated(impulse: f64, cap: f64) -> bool {
+    impulse.abs() >= cap * (1.0 - 1e-6)
 }
 
 /// Softness of soft elements acting in parallel on one row.
@@ -495,7 +549,23 @@ impl VelocityRowCache {
     /// limit applies a constant torque and does not resist a contact.
     pub(crate) fn motor_is_saturated(&self) -> bool {
         self.motor
-            .is_some_and(|motor| motor.accumulated.abs() >= motor.cap * (1.0 - 1e-6))
+            .is_some_and(|motor| is_saturated(motor.accumulated, motor.cap))
+    }
+
+    /// Inverse inertia of the joint's two bodies about the free axis.
+    pub(crate) fn axis_mobility(&self) -> f64 {
+        self.mass[5][5]
+    }
+
+    /// Softness and angular momentum of the armature's rotor.
+    pub(crate) fn rotor(&self) -> Option<(f64, f64)> {
+        let softness = self.armature?.softness;
+        Some((softness, self.rotor_velocity? / softness))
+    }
+
+    /// The rotor is geared rigidly to the joint: it turns with the axis.
+    pub(crate) fn turn_rotor(&mut self, axis_velocity: f64) {
+        self.rotor_velocity = Some(axis_velocity);
     }
 
     /// Count a free-axis impulse a contact pass already applied this substep. A
@@ -509,6 +579,9 @@ impl VelocityRowCache {
         let impulse = f64::from(impulse);
         if let Some(motor) = self.motor.as_mut().filter(|_| !saturated) {
             motor.accumulated += impulse * softness / motor.softness;
+            if motor.holds {
+                motor.target += impulse * softness;
+            }
         }
         if let Some(velocity) = self
             .rotor_velocity
@@ -571,6 +644,8 @@ struct VelocityMotor {
     accumulated: f64,
     softness: f64,
     hard_factor: MobileMassFactor,
+    /// The target makes the accumulated impulse hold the velocity at preparation.
+    holds: bool,
 }
 
 #[cfg(all(test, feature = "3d"))]

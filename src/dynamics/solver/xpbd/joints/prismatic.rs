@@ -143,33 +143,27 @@ impl XpbdConstraint<2> for PrismaticJoint {
         // whatever pushes one body feels the other through it. It may only push.
         let horizon = core::mem::take(&mut data.velocity_cache.stop_horizon);
         let horizon = if horizon > 0.0 { horizon } else { dt };
-        let stop = self
-            .limits
-            .filter(|_| self.limit_compliance == 0.0)
-            .and_then(|limits| {
-                let (linear1, linear2) = (-axis, axis);
-                let (angular1, angular2) = (axis.cross(r1 + separation), r2.cross(axis));
-                let speed = linear1.dot(a.linear_velocity)
-                    + linear2.dot(b.linear_velocity)
-                    + angular1.dot(a.angular_velocity)
-                    + angular2.dot(b.angular_velocity);
-                let slide = separation.dot(axis);
-                let (lower, upper) = (slide - limits.min, limits.max - slide);
-                let engaged = if lower <= (-speed).max(0.0) * horizon + STOP_CONTACT {
-                    Some((1.0, lower))
-                } else if upper <= speed.max(0.0) * horizon + STOP_CONTACT {
-                    Some((-1.0, upper))
-                } else {
-                    None
-                };
-                if engaged.is_some() {
-                    rows[2].linear1 = linear1;
-                    rows[2].linear2 = linear2;
-                    rows[2].angular1 = angular1;
-                    rows[2].angular2 = angular2;
-                }
-                engaged
-            });
+        let stop = self.stops([a, b], data).and_then(|stops| {
+            let [linear1, linear2, angular1, angular2] = stops.gradient;
+            let speed = linear1.dot(a.linear_velocity)
+                + linear2.dot(b.linear_velocity)
+                + angular1.dot(a.angular_velocity)
+                + angular2.dot(b.angular_velocity);
+            let engaged = if stops.lower <= (-speed).max(0.0) * horizon + STOP_CONTACT {
+                Some((1.0, stops.lower))
+            } else if stops.upper <= speed.max(0.0) * horizon + STOP_CONTACT {
+                Some((-1.0, stops.upper))
+            } else {
+                None
+            };
+            if engaged.is_some() {
+                rows[2].linear1 = linear1;
+                rows[2].linear2 = linear2;
+                rows[2].angular1 = angular1;
+                rows[2].angular2 = angular2;
+            }
+            engaged
+        });
         super::shared::prepare_velocity_rows(inertias, &rows, &mut data.velocity_cache);
         if let Some((sign, gap)) = stop {
             super::shared::prepare_velocity_stop(
@@ -197,6 +191,11 @@ impl XpbdConstraint<2> for PrismaticJoint {
 
 #[cfg(feature = "3d")]
 impl PrismaticJointSolverData {
+    /// Adds a stop's velocity impulse to the reported joint reaction.
+    pub(crate) fn record_stop_impulse(&mut self, gradient: &[Vec3; 4], impulse: f32, dt: f32) {
+        self.total_position_lagrange -= dt * gradient[1] * impulse;
+    }
+
     /// Adds a hard-row velocity impulse to the reported joint reaction.
     pub(crate) fn record_velocity_impulse(
         &mut self,
@@ -299,6 +298,25 @@ const STOP_CONTACT: f32 = 1.0e-5;
 
 #[cfg(feature = "3d")]
 impl PrismaticJoint {
+    /// The hard limits of the slider at the bodies' current poses.
+    pub(crate) fn stops(
+        &self,
+        [a, b]: [&SolverBody; 2],
+        data: &PrismaticJointSolverData,
+    ) -> Option<super::JointStops> {
+        let limits = self.limits.filter(|_| self.limit_compliance == 0.0)?;
+        let r1 = a.delta_rotation * data.world_r1;
+        let r2 = b.delta_rotation * data.world_r2;
+        let separation = b.delta_position - a.delta_position + r2 - r1 + data.center_difference;
+        let axis = a.delta_rotation * data.free_axis1;
+        let slide = separation.dot(axis);
+        Some(super::JointStops {
+            gradient: [-axis, axis, axis.cross(r1 + separation), r2.cross(axis)],
+            lower: slide - limits.min,
+            upper: limits.max - slide,
+        })
+    }
+
     /// Couple orientation and anchor alignment so positional impulses cannot
     /// reintroduce a locked rotation. The slider axis belongs to body 1's frame.
     fn constrain_frames(

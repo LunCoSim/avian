@@ -25,6 +25,7 @@ impl Plugin for XpbdSolverPlugin {
             app.init_resource::<JointVelocitySolverConfig>()
                 .register_type::<JointVelocitySolverConfig>();
             super::articulated::install(app);
+            super::driven_trees::install(app);
             app.add_systems(
                 SubstepSchedule,
                 relax_joint_contact_velocities

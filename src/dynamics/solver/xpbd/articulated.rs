@@ -11,8 +11,8 @@
 //! keep their iterative cone-clamped solve, with normal and friction sharing this
 //! response. Like the contact anchors, the response is held fixed over the step.
 //!
-//! A velocity drive below its torque limit, such as a brake, is a compliant row of
-//! the response. Its impulses count against the drive's budget for the substep, and
+//! A hinge drive below its torque limit, such as a brake or a servo, is a compliant row
+//! of the response. Its impulses count against the drive's budget for the substep, and
 //! the joint pass that follows every contact pass enforces the limit.
 //!
 //! A slider stop is a row of the response while the slider closes on it or rests
@@ -22,9 +22,10 @@
 //! is factored once per step when first used. The stop's own pass closes the
 //! remaining gap and keeps it one-sided.
 //!
-//! Position drives, hinge limits, compliant rows, and spherical and distance joints
+//! Slider drives, hinge limits, compliant rows, and spherical and distance joints
 //! are not part of the response. Their existing passes still own them.
 
+use super::driven_trees::{DrivenTrees, MechanismJoint};
 use super::joints::VelocityRowCache;
 use super::joints::*;
 use crate::{
@@ -47,7 +48,7 @@ use bevy::prelude::*;
 
 /// Pivots below this fraction of their original diagonal are redundant rows.
 /// Joint gradients are `f32`, so redundant rows agree only to about `1e-7`.
-const REDUNDANT_PIVOT: f64 = 1e-6;
+pub(super) const REDUNDANT_PIVOT: f64 = 1e-6;
 
 /// Contact rows whose mobility through the joints is below this fraction of the
 /// mobility of the two bodies alone are locked by the joints. What remains is the
@@ -113,7 +114,7 @@ fn add_velocity(body: &mut SolverBody, velocity: Spatial) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum JointKind {
+pub(super) enum JointKind {
     Fixed,
     Prismatic,
     Revolute,
@@ -127,7 +128,7 @@ struct JointRows {
     bodies: [SolverBodyIndex; 2],
     /// Index of this joint's drive in [`ArticulatedContacts::drive_impulses`].
     slot: usize,
-    /// Softness of row 5 from a velocity drive below its torque limit and an
+    /// Softness of row 5 from a drive below its torque limit and an
     /// armature, acting in parallel.
     drive: Option<f64>,
     /// Gradients as `[linear1, linear2, angular1, angular2]`.
@@ -499,7 +500,7 @@ fn dot(a: Spatial, b: Spatial) -> f64 {
 
 /// Cholesky factorization of a positive semidefinite matrix. Redundant rows get a
 /// zero pivot and carry no impulse.
-fn factorize(matrix: &mut [f64], count: usize) {
+pub(super) fn factorize(matrix: &mut [f64], count: usize) {
     for i in 0..count {
         let (above, current) = matrix.split_at_mut(i * count);
         let diagonal = current[i];
@@ -522,7 +523,7 @@ fn factorize(matrix: &mut [f64], count: usize) {
 }
 
 /// Solve with the leading block of a factor with `stride` columns.
-fn substitute(factor: &[f64], stride: usize, value: &mut [f64]) {
+pub(super) fn substitute(factor: &[f64], stride: usize, value: &mut [f64]) {
     for i in 0..value.len() {
         let row = &factor[i * stride..i * stride + i + 1];
         let sum: f64 = row[..i].iter().zip(&value[..i]).map(|(a, b)| a * b).sum();
@@ -979,7 +980,7 @@ fn articulated_slots(
     }
 }
 
-fn find(parents: &mut [u32], mut body: u32) -> u32 {
+pub(super) fn find(parents: &mut [u32], mut body: u32) -> u32 {
     while parents[body as usize] != body {
         parents[body as usize] = parents[parents[body as usize] as usize];
         body = parents[body as usize];
@@ -997,6 +998,7 @@ fn prepare_mechanisms(
     mut fixed: JointQuery<FixedJoint, FixedJointSolverData>,
     mut sliders: JointQuery<PrismaticJoint, PrismaticJointSolverData>,
     mut hinges: JointQuery<RevoluteJoint, RevoluteJointSolverData>,
+    mut driven: ResMut<DrivenTrees>,
     time: Res<Time>,
     substeps: Res<SubstepCount>,
 ) {
@@ -1008,6 +1010,9 @@ fn prepare_mechanisms(
     } = &mut *articulated;
     joints.clear();
     let substep = time.delta_secs() / substeps.0 as f32;
+    for (_, hinge, mut data) in hinges.iter_mut() {
+        data.assign_drive(hinge.has_position_drive());
+    }
     collect_rows(
         &mut fixed,
         JointKind::Fixed,
@@ -1039,10 +1044,6 @@ fn prepare_mechanisms(
         joints,
     );
 
-    articulated_slots(&mut hinges, joints);
-    drive_impulses.clear();
-    drive_impulses.resize(joints.len(), 0.0);
-
     // Connect movable bodies. A joint to a fixed body constrains without connecting.
     parents.clear();
     parents.extend(0..solver_bodies.len() as u32);
@@ -1061,6 +1062,48 @@ fn prepare_mechanisms(
         if let [Some(a), Some(b)] = movable {
             let (a, b) = (find(parents, a.0), find(parents, b.0));
             parents[a.max(b) as usize] = a.min(b);
+        }
+    }
+
+    build_driven_trees(&mut driven, joints, parents, &mut hinges, &solver_bodies);
+    articulated_slots(&mut hinges, joints);
+    drive_impulses.clear();
+    drive_impulses.resize(joints.len(), 0.0);
+}
+
+/// Find the mechanisms that a position drive acts on, and tell their hinges that the
+/// mechanism's solve owns their drives.
+fn build_driven_trees(
+    driven: &mut DrivenTrees,
+    joints: &[JointRows],
+    parents: &mut [u32],
+    hinges: &mut JointQuery<RevoluteJoint, RevoluteJointSolverData>,
+    solver_bodies: &SolverBodies,
+) {
+    let mechanism_joints: Vec<MechanismJoint> = joints
+        .iter()
+        .map(|joint| {
+            let movable = joint.bodies.map(|body| is_movable(solver_bodies, body));
+            MechanismJoint {
+                entity: joint.entity,
+                kind: joint.kind,
+                bodies: joint.bodies,
+                movable,
+                root: find(parents, joint.bodies[usize::from(!movable[0])].0),
+                position_drive: joint.kind == JointKind::Revolute
+                    && hinges
+                        .get(joint.entity)
+                        .is_ok_and(|(_, hinge, _)| hinge.has_position_drive()),
+            }
+        })
+        .collect();
+    driven.build(&mechanism_joints, solver_bodies.len());
+    for (_, _, mut data) in hinges.iter_mut() {
+        data.assign_drive(false);
+    }
+    for hinge in driven.hinges() {
+        if let Ok((_, _, mut data)) = hinges.get_mut(hinge) {
+            data.assign_drive(true);
         }
     }
 }

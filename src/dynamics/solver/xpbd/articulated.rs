@@ -12,18 +12,26 @@
 //! response. Like the contact anchors, the response is held fixed over the step.
 //!
 //! A hinge drive below its torque limit, such as a brake or a servo, is a compliant row
-//! of the response. Its impulses count against the drive's budget for the substep, and
-//! the joint pass that follows every contact pass enforces the limit.
+//! of the response, and so is the position drive of a slider. Its impulses count against
+//! the drive's budget for the substep, and the joint pass that follows every contact pass
+//! enforces the limit.
 //!
 //! A slider stop is a row of the response while the slider closes on it or rests
 //! against it, so a leg that has bottomed out carries its hull into the contact.
 //! A slider moving away from its stop is free: each contact pass picks the
 //! response for the stops engaged at its start, and every set of engaged stops
 //! is factored once per step when first used. The stop's own pass closes the
-//! remaining gap and keeps it one-sided.
+//! remaining gap and keeps it one-sided. A stop takes the place of the slider's drive,
+//! which shares its row.
 //!
-//! Slider drives, hinge limits, compliant rows, and spherical and distance joints
-//! are not part of the response. Their existing passes still own them.
+//! A slider drive and its stop together answer to what the ground carries: a strut that
+//! rests on its stop would lift off it if its drive were solved without the ground. The
+//! drives of a mechanism with a slider position drive are therefore solved after contacts
+//! are warm started. The warm start then acts on the touched bodies alone, and the
+//! drives' solve passes it on.
+//!
+//! Slider drives towards a speed alone, hinge limits, compliant rows, and spherical and
+//! distance joints are not part of the response. Their existing passes still own them.
 
 use super::driven_trees::{DrivenTrees, MechanismJoint};
 use super::joints::VelocityRowCache;
@@ -120,6 +128,13 @@ pub(super) enum JointKind {
     Revolute,
 }
 
+impl JointKind {
+    /// The row of the joint's free axis.
+    pub(super) fn axis_row(self) -> usize {
+        if self == Self::Prismatic { 2 } else { 5 }
+    }
+}
+
 /// The hard rows of one joint at the start of the step.
 #[derive(Clone, Copy, Debug)]
 struct JointRows {
@@ -128,15 +143,19 @@ struct JointRows {
     bodies: [SolverBodyIndex; 2],
     /// Index of this joint's drive in [`ArticulatedContacts::drive_impulses`].
     slot: usize,
-    /// Softness of row 5 from a drive below its torque limit and an
+    /// Softness of the free-axis row from a drive below its limit and an
     /// armature, acting in parallel.
     drive: Option<f64>,
+    /// Whether the joint is a slider with a position drive.
+    slider_drive: bool,
     /// Gradients as `[linear1, linear2, angular1, angular2]`.
     gradients: [[Vec3; 4]; 6],
     /// A stop this step may reach: its row and the sign its impulse must have.
     stop: Option<(usize, f64)>,
-    /// Impulse applied by the articulated response this step.
+    /// Impulse applied by the articulated response this step, without the stop's.
     impulse: [f32; 6],
+    /// Impulse of the stop in the articulated response this step.
+    stop_impulse: f32,
 }
 
 impl JointRows {
@@ -152,6 +171,9 @@ struct Mechanism {
     bodies: Vec<SolverBodyIndex>,
     contact_bodies: usize,
     joints: Vec<JointRows>,
+    /// Whether a slider position drive acts on it, so that its drives are solved after
+    /// contacts are warm started.
+    sprung: bool,
     /// Joints with a stop row, by stop bit.
     stops: Vec<usize>,
     /// Inverse mass of each body.
@@ -307,15 +329,11 @@ impl Mechanism {
         }
     }
 
-    fn is_row(&self, engaged: u32, joint: usize, row: usize) -> bool {
-        match self.joints[joint].stop {
-            Some((stop, _)) if stop == row => self
-                .stops
-                .iter()
-                .position(|index| *index == joint)
-                .is_some_and(|bit| engaged & (1 << bit) != 0),
-            _ => true,
-        }
+    /// Whether `row` of the joint is a stop, and is engaged.
+    fn stop_state(&self, engaged: u32, joint: usize, row: usize) -> Option<bool> {
+        self.joints[joint].stop.filter(|(stop, _)| *stop == row)?;
+        let bit = self.stops.iter().position(|index| *index == joint);
+        Some(bit.is_some_and(|bit| engaged & (1 << bit) != 0))
     }
 
     /// Factor the joint rows and compute the response of every body.
@@ -333,9 +351,11 @@ impl Mechanism {
                     .bodies
                     .map(|body| self.bodies.iter().position(|known| *known == body));
                 for row in 0..6 {
-                    if (row == 5 && joint.drive.is_some()) != drives
-                        || !self.is_row(engaged, joint_index, row)
-                    {
+                    let stop = self.stop_state(engaged, joint_index, row);
+                    // An engaged stop holds the axis against its drive.
+                    let driven =
+                        row == joint.kind.axis_row() && joint.drive.is_some() && stop != Some(true);
+                    if driven != drives || (stop == Some(false) && !driven) {
                         continue;
                     }
                     let side = |side: usize| {
@@ -480,9 +500,13 @@ impl Mechanism {
                 })
                 .sum::<f32>();
             let joint = &mut self.joints[*joint];
-            joint.impulse[*joint_row] += impulse;
             if row >= solve.hard_rows {
+                joint.impulse[*joint_row] += impulse;
                 drive_impulses[joint.slot] += impulse;
+            } else if joint.stop.is_some_and(|(stop, _)| stop == *joint_row) {
+                joint.stop_impulse += impulse;
+            } else {
+                joint.impulse[*joint_row] += impulse;
             }
         }
         self.pending.fill([Vec3::ZERO; 2]);
@@ -662,15 +686,11 @@ impl ArticulatedContacts {
     /// Count drive impulses applied by contact passes against the drives' budgets.
     pub(crate) fn settle_drives<'a>(
         &mut self,
-        hinges: impl Iterator<Item = &'a mut RevoluteJointSolverData>,
+        accounts: impl Iterator<Item = (&'a mut VelocityRowCache, Option<usize>)>,
     ) {
-        for data in hinges {
-            if let Some(impulse) = data
-                .drive_slot
-                .and_then(|slot| self.drive_impulses.get_mut(slot))
-            {
-                data.velocity_cache
-                    .add_axis_impulse(core::mem::take(impulse));
+        for (cache, slot) in accounts {
+            if let Some(impulse) = slot.and_then(|slot| self.drive_impulses.get_mut(slot)) {
+                cache.add_axis_impulse(core::mem::take(impulse));
             }
         }
     }
@@ -762,13 +782,24 @@ impl ArticulatedContacts {
         for index in self.order.iter().copied() {
             let constraint = &mut *constraints[index];
             let contact = &mut self.contacts[index];
-            let response = contact.response(&self.mechanisms);
+            let mut response = contact.response(&self.mechanisms);
             let solves = contact.solves(&self.mechanisms);
             if contact.prepared != solves {
                 contact.prepare_masses(constraint, &response);
                 contact.prepared = solves;
             }
             let contact = &self.contacts[index];
+            // The drives' solve that follows the warm start passes these impulses on.
+            let alone = contact.slots.map(|slot| {
+                matches!(pass, ContactPass::WarmStart { .. })
+                    && slot.is_some_and(|(mechanism, _)| self.mechanisms[mechanism].sprung)
+            });
+            for (side, alone) in alone.into_iter().enumerate() {
+                if alone {
+                    response[side] = [SpatialMap::ZERO; 2];
+                    response[side][side] = contact.free[side];
+                }
+            }
             let mut total = [[Vec3::ZERO; 2]; 2];
             let response = &response;
             let respond = |body1: &mut SolverBody,
@@ -829,7 +860,7 @@ impl ArticulatedContacts {
             }
             // The two touched bodies already moved. Move the other contact bodies.
             for (side, impulse) in total.into_iter().enumerate() {
-                let Some((mechanism, slot)) = contact.slots[side] else {
+                let Some((mechanism, slot)) = contact.slots[side].filter(|_| !alone[side]) else {
                     continue;
                 };
                 let mechanism = &mut self.mechanisms[mechanism];
@@ -944,10 +975,11 @@ fn collect_rows<J>(
         joint.prepare_velocity_projection(state, inertia, &mut data, substep);
         let mut gradients = cache(&mut data).gradients;
         let drive = cache(&mut data).axis_softness(saturated);
-        if kind == JointKind::Revolute && drive.is_none() {
+        let stop = cache(&mut data).stop();
+        if kind != JointKind::Fixed && drive.is_none() && stop.is_none() {
             // The free axis is free, or only a drive at its limit acts on it,
-            // applying a constant torque.
-            gradients[5] = [Vec3::ZERO; 4];
+            // applying a constant effort.
+            gradients[kind.axis_row()] = [Vec3::ZERO; 4];
         }
         if gradients.iter().flatten().any(|part| *part != Vec3::ZERO) {
             output.push(JointRows {
@@ -956,26 +988,37 @@ fn collect_rows<J>(
                 bodies,
                 slot: output.len(),
                 drive,
+                slider_drive: false,
                 gradients,
-                stop: cache(&mut data).stop(),
+                stop,
                 impulse: [0.0; 6],
+                stop_impulse: 0.0,
             });
         }
     }
     output[start..].sort_unstable_by_key(|joint| joint.entity.index());
 }
 
-/// Tell each hinge where contact passes accumulate its drive impulse.
+/// Tell each joint where contact passes accumulate its drive impulse.
 fn articulated_slots(
+    sliders: &mut JointQuery<PrismaticJoint, PrismaticJointSolverData>,
     hinges: &mut JointQuery<RevoluteJoint, RevoluteJointSolverData>,
     joints: &[JointRows],
 ) {
+    for (_, _, mut data) in sliders.iter_mut() {
+        data.drive.slot = None;
+    }
     for (_, _, mut data) in hinges.iter_mut() {
-        data.drive_slot = None;
+        data.drive.slot = None;
     }
     for joint in joints.iter().filter(|joint| joint.drive.is_some()) {
-        if let Ok((_, _, mut data)) = hinges.get_mut(joint.entity) {
-            data.drive_slot = Some(joint.slot);
+        let slot = Some(joint.slot);
+        if joint.kind == JointKind::Prismatic {
+            if let Ok((_, _, mut data)) = sliders.get_mut(joint.entity) {
+                data.drive.slot = slot;
+            }
+        } else if let Ok((_, _, mut data)) = hinges.get_mut(joint.entity) {
+            data.drive.slot = slot;
         }
     }
 }
@@ -1010,8 +1053,11 @@ fn prepare_mechanisms(
     } = &mut *articulated;
     joints.clear();
     let substep = time.delta_secs() / substeps.0 as f32;
+    for (_, slider, mut data) in sliders.iter_mut() {
+        data.drive.assign(slider.has_position_drive());
+    }
     for (_, hinge, mut data) in hinges.iter_mut() {
-        data.assign_drive(hinge.has_position_drive());
+        data.drive.assign(hinge.has_position_drive());
     }
     collect_rows(
         &mut fixed,
@@ -1065,45 +1111,71 @@ fn prepare_mechanisms(
         }
     }
 
-    build_driven_trees(&mut driven, joints, parents, &mut hinges, &solver_bodies);
-    articulated_slots(&mut hinges, joints);
+    build_driven_trees(
+        &mut driven,
+        joints,
+        parents,
+        &mut sliders,
+        &mut hinges,
+        &solver_bodies,
+    );
+    articulated_slots(&mut sliders, &mut hinges, joints);
     drive_impulses.clear();
     drive_impulses.resize(joints.len(), 0.0);
 }
 
-/// Find the mechanisms that a position drive acts on, and tell their hinges that the
-/// mechanism's solve owns their drives.
+/// Find the mechanisms that a position drive acts on, and tell their hinges and sliders
+/// that the mechanism's solve owns their drives.
 fn build_driven_trees(
     driven: &mut DrivenTrees,
-    joints: &[JointRows],
+    joints: &mut [JointRows],
     parents: &mut [u32],
+    sliders: &mut JointQuery<PrismaticJoint, PrismaticJointSolverData>,
     hinges: &mut JointQuery<RevoluteJoint, RevoluteJointSolverData>,
     solver_bodies: &SolverBodies,
 ) {
     let mechanism_joints: Vec<MechanismJoint> = joints
-        .iter()
+        .iter_mut()
         .map(|joint| {
             let movable = joint.bodies.map(|body| is_movable(solver_bodies, body));
+            joint.slider_drive = joint.kind == JointKind::Prismatic
+                && sliders
+                    .get(joint.entity)
+                    .is_ok_and(|(_, slider, _)| slider.has_position_drive());
+            let hinge_drive = joint.kind == JointKind::Revolute
+                && hinges
+                    .get(joint.entity)
+                    .is_ok_and(|(_, hinge, _)| hinge.has_position_drive());
             MechanismJoint {
                 entity: joint.entity,
                 kind: joint.kind,
                 bodies: joint.bodies,
                 movable,
                 root: find(parents, joint.bodies[usize::from(!movable[0])].0),
-                position_drive: joint.kind == JointKind::Revolute
-                    && hinges
-                        .get(joint.entity)
-                        .is_ok_and(|(_, hinge, _)| hinge.has_position_drive()),
+                position_drive: joint.slider_drive || hinge_drive,
             }
         })
         .collect();
     driven.build(&mechanism_joints, solver_bodies.len());
-    for (_, _, mut data) in hinges.iter_mut() {
-        data.assign_drive(false);
+    for (_, _, mut data) in sliders.iter_mut() {
+        data.drive.assign(false);
     }
-    for hinge in driven.hinges() {
-        if let Ok((_, _, mut data)) = hinges.get_mut(hinge) {
-            data.assign_drive(true);
+    for (_, _, mut data) in hinges.iter_mut() {
+        data.drive.assign(false);
+    }
+    for (joint, kind) in driven.joints() {
+        match kind {
+            JointKind::Fixed => {}
+            JointKind::Prismatic => {
+                if let Ok((_, _, mut data)) = sliders.get_mut(joint) {
+                    data.drive.assign(true);
+                }
+            }
+            JointKind::Revolute => {
+                if let Ok((_, _, mut data)) = hinges.get_mut(joint) {
+                    data.drive.assign(true);
+                }
+            }
         }
     }
 }
@@ -1207,6 +1279,7 @@ fn prepare_contact_responses(
                 mechanism.bodies.push(body);
             }
         }
+        mechanism.sprung |= joint.slider_drive;
         mechanism.joints.push(*joint);
     }
     for mechanism in mechanisms.iter_mut() {
@@ -1237,7 +1310,7 @@ fn responding_sides(constraint: &ContactConstraint) -> [bool; 2] {
     ]
 }
 
-fn warm_start_articulated(
+pub(super) fn warm_start_articulated(
     mut articulated: ResMut<ArticulatedContacts>,
     mut solver_bodies: ResMut<SolverBodies>,
     mut graph: ResMut<ConstraintGraph>,
@@ -1331,6 +1404,9 @@ fn finish_articulated(
             JointKind::Prismatic => {
                 if let Ok(mut data) = sliders.get_mut(joint.entity) {
                     data.record_velocity_impulse(&joint.gradients, joint.impulse, substep);
+                    if data.drive.opened.is_some() {
+                        data.record_stop_impulse(&joint.gradients[2], joint.stop_impulse, substep);
+                    }
                 }
             }
             JointKind::Revolute => {

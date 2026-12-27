@@ -26,6 +26,10 @@ pub struct PrismaticJointSolverData {
     #[reflect(ignore)]
     #[cfg_attr(feature = "serialize", serde(skip))]
     pub(in crate::dynamics::solver::xpbd) velocity_cache: super::shared::VelocityRowCache,
+    #[cfg(feature = "3d")]
+    #[reflect(ignore)]
+    #[cfg_attr(feature = "serialize", serde(skip))]
+    pub(in crate::dynamics::solver::xpbd) drive: super::DriveState,
 }
 
 impl XpbdConstraintSolverData for PrismaticJointSolverData {
@@ -143,28 +147,45 @@ impl XpbdConstraint<2> for PrismaticJoint {
         // whatever pushes one body feels the other through it. It may only push.
         let horizon = core::mem::take(&mut data.velocity_cache.stop_horizon);
         let horizon = if horizon > 0.0 { horizon } else { dt };
+        let (gradient, _) = data.slide([a, b]);
+        let [linear1, linear2, angular1, angular2] = gradient;
+        let speed = linear1.dot(a.linear_velocity)
+            + linear2.dot(b.linear_velocity)
+            + angular1.dot(a.angular_velocity)
+            + angular2.dot(b.angular_velocity);
         let stop = self.stops([a, b], data).and_then(|stops| {
-            let [linear1, linear2, angular1, angular2] = stops.gradient;
-            let speed = linear1.dot(a.linear_velocity)
-                + linear2.dot(b.linear_velocity)
-                + angular1.dot(a.angular_velocity)
-                + angular2.dot(b.angular_velocity);
-            let engaged = if stops.lower <= (-speed).max(0.0) * horizon + STOP_CONTACT {
+            if stops.lower <= (-speed).max(0.0) * horizon + STOP_CONTACT {
                 Some((1.0, stops.lower))
             } else if stops.upper <= speed.max(0.0) * horizon + STOP_CONTACT {
                 Some((-1.0, stops.upper))
             } else {
                 None
-            };
-            if engaged.is_some() {
-                rows[2].linear1 = linear1;
-                rows[2].linear2 = linear2;
-                rows[2].angular1 = angular1;
-                rows[2].angular2 = angular2;
             }
-            engaged
         });
+        let driven = data.drive.in_driven_tree && self.has_position_drive();
+        let drive = data.drive.opened.or_else(|| {
+            driven
+                .then(|| self.axis_drive([a, b], inertias, data, dt))
+                .flatten()
+        });
+        if stop.is_some() || drive.is_some() {
+            rows[2].linear1 = linear1;
+            rows[2].linear2 = linear2;
+            rows[2].angular1 = angular1;
+            rows[2].angular2 = angular2;
+        }
         super::shared::prepare_velocity_rows(inertias, &rows, &mut data.velocity_cache);
+        if drive.is_some() {
+            super::shared::prepare_velocity_axis(
+                &mut data.velocity_cache,
+                2,
+                drive,
+                data.drive.opened.is_some(),
+                0.0,
+                f64::from(speed),
+                data.drive.impulse,
+            );
+        }
         if let Some((sign, gap)) = stop {
             super::shared::prepare_velocity_stop(
                 &mut data.velocity_cache,
@@ -183,26 +204,49 @@ impl XpbdConstraint<2> for PrismaticJoint {
         data: &mut PrismaticJointSolverData,
         dt: f32,
     ) {
-        let impulse = super::shared::solve_velocity_rows(bodies, &mut data.velocity_cache);
+        let mut impulse = super::shared::solve_velocity_rows(bodies, &mut data.velocity_cache);
         let gradients = data.velocity_cache.gradients;
+        let stop = data.velocity_cache.stop_impulse();
+        impulse[2] -= stop;
         data.record_velocity_impulse(&gradients, impulse, dt);
+        if data.drive.opened.is_some() {
+            data.record_stop_impulse(&gradients[2], stop, dt);
+        }
     }
 }
 
 #[cfg(feature = "3d")]
 impl PrismaticJointSolverData {
+    /// The row of the free axis as `[linear1, linear2, angular1, angular2]`, and how far
+    /// the slider is out along it, at the bodies' current poses.
+    pub(crate) fn slide(&self, [a, b]: [&SolverBody; 2]) -> ([Vec3; 4], f32) {
+        let r1 = a.delta_rotation * self.world_r1;
+        let r2 = b.delta_rotation * self.world_r2;
+        let separation = b.delta_position - a.delta_position + r2 - r1 + self.center_difference;
+        let axis = a.delta_rotation * self.free_axis1;
+        let gradient = [-axis, axis, axis.cross(r1 + separation), r2.cross(axis)];
+        (gradient, separation.dot(axis))
+    }
+
+    /// The rows that count the drive's impulses, and where contact passes leave them.
+    pub(crate) fn drive_account(&mut self) -> (&mut super::VelocityRowCache, Option<usize>) {
+        (&mut self.velocity_cache, self.drive.slot)
+    }
+
     /// Adds a stop's velocity impulse to the reported joint reaction.
     pub(crate) fn record_stop_impulse(&mut self, gradient: &[Vec3; 4], impulse: f32, dt: f32) {
         self.total_position_lagrange -= dt * gradient[1] * impulse;
     }
 
-    /// Adds a hard-row velocity impulse to the reported joint reaction.
+    /// Adds a hard-row and motor velocity impulse to the reported joint reaction.
     pub(crate) fn record_velocity_impulse(
         &mut self,
         gradients: &[[Vec3; 4]; 6],
         impulse: [f32; 6],
         dt: f32,
     ) {
+        self.total_motor_lagrange += dt * impulse[2];
+        self.total_position_lagrange -= dt * gradients[2][1] * impulse[2];
         self.total_position_lagrange -=
             dt * (gradients[0][1] * impulse[0] + gradients[1][1] * impulse[1]);
         self.angle_constraint.total_lagrange -= dt * Vec3::new(impulse[3], impulse[4], impulse[5]);
@@ -298,20 +342,38 @@ const STOP_CONTACT: f32 = 1.0e-5;
 
 #[cfg(feature = "3d")]
 impl PrismaticJoint {
+    /// Whether the motor drives the slider towards a position.
+    pub(crate) fn has_position_drive(&self) -> bool {
+        super::shared::is_position_drive(&self.motor)
+    }
+
+    /// The law of the motor over a substep from the bodies' current poses.
+    pub(crate) fn axis_drive(
+        &self,
+        bodies: [&SolverBody; 2],
+        inertias: [&SolverBodyInertia; 2],
+        data: &PrismaticJointSolverData,
+        dt: f32,
+    ) -> Option<super::AxisDrive> {
+        let (gradient, slide) = data.slide(bodies);
+        super::AxisDrive::new(
+            &self.motor,
+            self.motor.target_position - slide,
+            super::shared::two_body_mobility(gradient, inertias),
+            dt,
+        )
+    }
+
     /// The hard limits of the slider at the bodies' current poses.
     pub(crate) fn stops(
         &self,
-        [a, b]: [&SolverBody; 2],
+        bodies: [&SolverBody; 2],
         data: &PrismaticJointSolverData,
     ) -> Option<super::JointStops> {
         let limits = self.limits.filter(|_| self.limit_compliance == 0.0)?;
-        let r1 = a.delta_rotation * data.world_r1;
-        let r2 = b.delta_rotation * data.world_r2;
-        let separation = b.delta_position - a.delta_position + r2 - r1 + data.center_difference;
-        let axis = a.delta_rotation * data.free_axis1;
-        let slide = separation.dot(axis);
+        let (gradient, slide) = data.slide(bodies);
         Some(super::JointStops {
-            gradient: [-axis, axis, axis.cross(r1 + separation), r2.cross(axis)],
+            gradient,
             lower: slide - limits.min,
             upper: limits.max - slide,
         })
@@ -402,6 +464,12 @@ impl PrismaticJoint {
         dt: f32,
     ) {
         let motor = &self.motor;
+
+        #[cfg(feature = "3d")]
+        if solver_data.drive.opened.is_some() {
+            // The mechanism has been solved with this drive.
+            return;
+        }
 
         if !motor.enabled {
             return;

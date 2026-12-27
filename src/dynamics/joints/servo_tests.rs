@@ -1,4 +1,4 @@
-//! Position drives of revolute joints, judged against exact statics.
+//! Position drives of hinges and sliders, judged against exact statics.
 //!
 //! Gravity acts along -Y and every hinge turns about Z, so the mechanisms stay in a
 //! plane. A mechanism at rest carries exactly its gravity moment at each hinge, and
@@ -608,39 +608,363 @@ fn light_links_hold_a_heavy_load() {
     assert!((20_000.0 * q / load - 1.0).abs() < 0.01, "{q}");
 }
 
-/// Not a verdict: slider drives are solved from their two bodies alone. Prints how soft
-/// an offset sprung slider is, and a hinge drive that rides on one.
+fn linear_spring(stiffness: f64, damping: f64) -> LinearMotor {
+    LinearMotor::new(MotorModel::ForceBased {
+        stiffness: stiffness as f32,
+        damping: damping as f32,
+    })
+}
+
+/// Lateral distance from each carriage to the slider that carries it.
+const OFFSET: f64 = 0.3;
+
+struct Lift {
+    carriages: Vec<Entity>,
+    joints: Vec<Entity>,
+}
+
+/// Carriages of 2 kg that slide along Y, each on a spring from the one before it and
+/// `OFFSET` to its side.
+fn lift(
+    app: &mut App,
+    stiffness: &[f64],
+    edit: impl Fn(usize, LinearMotor) -> LinearMotor,
+) -> Lift {
+    let mut previous = anchor(app, RVector::ZERO);
+    let (mut carriages, mut joints) = (vec![], vec![]);
+    for (index, stiffness) in stiffness.iter().enumerate() {
+        let at = RVector::X * (OFFSET * (index + 1) as f64);
+        let carriage = body(app, 2.0, 0.05, at);
+        let motor = linear_spring(*stiffness, 0.13 * stiffness);
+        joints.push(
+            app.world_mut()
+                .spawn((
+                    PrismaticJoint::new(previous, carriage)
+                        .with_slider_axis(Vec3::Y)
+                        .with_local_anchor2(Vec3::NEG_X * OFFSET as f32)
+                        .with_motor(edit(index, motor)),
+                    JointForces::new(),
+                ))
+                .id(),
+        );
+        carriages.push(carriage);
+        previous = carriage;
+    }
+    Lift { carriages, joints }
+}
+
+fn height(app: &App, body: Entity) -> f64 {
+    app.world().get::<Position>(body).unwrap().0.y
+}
+
+fn speed(app: &App, body: Entity) -> f64 {
+    f64::from(app.world().get::<LinearVelocity>(body).unwrap().0.length())
+}
+
+fn reaction(app: &App, joint: Entity) -> &JointForces {
+    app.world().get::<JointForces>(joint).unwrap()
+}
+
+/// Every slider of a stack at rest carries the weight above it at the authored
+/// stiffness. Exact: `stiffness * sag = mass above * g`.
 #[test]
-#[ignore = "a measurement, not a verdict"]
-fn sprung_slider_table() {
+fn sliders_hold_their_load_at_the_authored_stiffness() {
+    for count in [1, 3] {
+        for substeps in [8, 64] {
+            let mut app = app(substeps);
+            let stiffness: Vec<f64> = (0..count).map(|i| 150.0 * (count - i) as f64).collect();
+            let lift = lift(&mut app, &stiffness, |_, motor| motor);
+            run(&mut app, 30.0);
+            let mut below = 0.0;
+            for i in 0..count {
+                let at = height(&app, lift.carriages[i]);
+                let load = 2.0 * G * (count - i) as f64;
+                let softness = stiffness[i] * (below - at) / load;
+                let force = f64::from(reaction(&app, lift.joints[i]).motor_force()) / load;
+                println!(
+                    "SLIDER count={count} substeps={substeps} joint={i} softness={softness:.4} force={force:.5}"
+                );
+                assert!(speed(&app, lift.carriages[i]) < 1e-4);
+                assert!((softness - 1.0).abs() < 0.01, "slider {i}: {softness}");
+                assert!((force - 1.0).abs() < 0.01, "slider {i}: {force}");
+                below = at;
+            }
+        }
+    }
+}
+
+/// Gains per unit of mass scale with the mobility of the slider's two bodies at its
+/// axis, `1 / m + offset^2 / I`.
+#[test]
+fn normalized_slider_drives_hold_their_load() {
+    let mobility = 1.0 / 2.0 + OFFSET * OFFSET / 0.05;
+    for (model, gain) in [
+        (
+            MotorModel::AccelerationBased {
+                stiffness: 400.0,
+                damping: 40.0,
+            },
+            400.0,
+        ),
+        (
+            MotorModel::SpringDamper {
+                frequency: 3.0,
+                damping_ratio: 1.0,
+            },
+            (core::f64::consts::TAU * 3.0).powi(2),
+        ),
+    ] {
+        let mut app = app(8);
+        let lift = lift(&mut app, &[1.0], |_, motor| motor.with_motor_model(model));
+        run(&mut app, 20.0);
+        let softness = -gain / mobility * height(&app, lift.carriages[0]) / (2.0 * G);
+        println!("SLIDER {model:?} softness={softness:.4}");
+        assert!((softness - 1.0).abs() < 0.01, "{model:?}: {softness}");
+    }
+}
+
+/// An arm on a sprung carriage. Exact: the slider carries both weights, and the hinge
+/// the moment of the arm alone, whatever the carriage does.
+#[test]
+fn a_hinge_drive_rides_on_a_sprung_slider() {
     for substeps in [8, 64] {
         let mut app = app(substeps);
-        let base = anchor(&mut app, RVector::ZERO);
-        let carriage = body(&mut app, 2.0, 0.05, RVector::X * 0.3);
-        let link = body(&mut app, 1.0, 0.01, RVector::X * (0.3 + HALF));
+        let lift = lift(&mut app, &[300.0], |_, motor| motor);
+        let link = body(&mut app, 1.0, 0.01, RVector::X * (OFFSET + HALF));
         app.world_mut().spawn(
-            PrismaticJoint::new(base, carriage)
-                .with_slider_axis(Vec3::Y)
-                .with_local_anchor2(Vec3::NEG_X * 0.3)
-                .with_motor(LinearMotor::new(MotorModel::ForceBased {
-                    stiffness: 300.0,
-                    damping: 40.0,
-                })),
-        );
-        app.world_mut().spawn(
-            RevoluteJoint::new(carriage, link)
+            RevoluteJoint::new(lift.carriages[0], link)
                 .with_local_anchor2(Vec3::NEG_X * HALF as f32)
                 .with_motor(spring(8.0, 1.0)),
         );
         run(&mut app, 30.0);
         let q = -pitch(&app, link);
-        let slide = -app.world().get::<Position>(carriage).unwrap().0.y;
-        println!(
-            "SLIDER substeps={substeps} slider={:.4} hinge={:.4}",
-            300.0 * slide / (3.0 * G),
-            8.0 * q / (G * HALF * q.cos()),
-        );
+        let slider = -300.0 * height(&app, lift.carriages[0]) / (3.0 * G);
+        let hinge = 8.0 * q / (G * HALF * q.cos());
+        println!("RIDER substeps={substeps} slider={slider:.4} hinge={hinge:.4}");
+        assert!((slider - 1.0).abs() < 0.01, "{slider}");
+        assert!((hinge - 1.0).abs() < 0.01, "{hinge}");
     }
+}
+
+/// A sprung carriage at the tip of a sprung arm, sliding across the arm. Exact, for an
+/// arm at `q`: the slider carries `m g cos q`, and the hinge the moment of both weights.
+#[test]
+fn a_slider_drive_rides_on_a_sprung_hinge() {
+    for substeps in [8, 64] {
+        let mut app = app(substeps);
+        let base = anchor(&mut app, RVector::ZERO);
+        let link = body(&mut app, 1.0, 0.01, RVector::X * HALF);
+        let carriage = body(&mut app, 1.0, 0.02, RVector::X * (2.0 * HALF + 0.2));
+        app.world_mut().spawn(
+            RevoluteJoint::new(base, link)
+                .with_local_anchor2(Vec3::NEG_X * HALF as f32)
+                .with_motor(spring(16.0, 2.0)),
+        );
+        app.world_mut().spawn(
+            PrismaticJoint::new(link, carriage)
+                .with_slider_axis(Vec3::Y)
+                .with_local_anchor1(Vec3::X * HALF as f32)
+                .with_local_anchor2(Vec3::NEG_X * 0.2)
+                .with_motor(linear_spring(100.0, 12.0)),
+        );
+        run(&mut app, 30.0);
+        let q = pitch(&app, link);
+        let [arm, load] = [link, carriage].map(|b| app.world().get::<Position>(b).unwrap().0);
+        let between = load - arm;
+        let slide = between.y * q.cos() - between.x * q.sin();
+        let slider = -100.0 * slide / (G * q.cos());
+        let hinge = -16.0 * q / (G * (arm.x + load.x));
+        println!("CARRIED substeps={substeps} slider={slider:.4} hinge={hinge:.4}");
+        assert!((slider - 1.0).abs() < 0.01, "{slider}");
+        assert!((hinge - 1.0).abs() < 0.01, "{hinge}");
+    }
+}
+
+/// The force limit bounds what a drive holds. The drive asks for far more throughout, so
+/// the centre of mass of what hangs on it falls at `g - cap / mass`.
+#[test]
+fn force_limits_bound_a_slider_drive() {
+    let fall = |cap: Option<f32>| {
+        let mut app = app(8);
+        let lift = lift(&mut app, &[300.0, 150.0], |index, motor| {
+            match (index, cap) {
+                (0, Some(cap)) => motor.with_target_position(1.0).with_max_force(cap),
+                (0, None) => {
+                    let mut motor = motor;
+                    motor.set_enabled(false);
+                    motor
+                }
+                _ => motor,
+            }
+        });
+        run(&mut app, 0.5);
+        let centre = (height(&app, lift.carriages[0]) + height(&app, lift.carriages[1])) / 2.0;
+        (
+            centre,
+            f64::from(reaction(&app, lift.joints[0]).motor_force()),
+        )
+    };
+    let (free, _) = fall(None);
+    let (zero, none) = fall(Some(0.0));
+    let (limited, force) = fall(Some(1.0));
+    println!("FORCE LIMIT free={free:.5} zero={zero:.5} limited={limited:.5} force={force:.6}");
+    assert!(free < -0.15, "an undriven stack falls: {free}");
+    assert!((zero - free).abs() < 1e-4 && none == 0.0, "{zero} {none}");
+    let weight = 4.0 * G;
+    let expected = (weight - 1.0) / weight;
+    assert!(
+        (limited / free - expected).abs() < 2e-3,
+        "{}",
+        limited / free
+    );
+    assert!((force - 1.0).abs() < 1e-3, "{force}");
+}
+
+/// A slider on its stop rests there. The drive holds what its law gives at the stop, and
+/// the stop the rest: together they carry the weight.
+#[test]
+fn a_slider_drive_rests_on_the_stop_it_presses() {
+    // The first drive presses the upper stop. The second is too weak for the load,
+    // which presses the lower one.
+    for (stiffness, target, rest) in [(1000.0, 0.1, 0.02), (50.0, 0.0, -0.02)] {
+        let mut app = app(8);
+        let lift = lift(&mut app, &[stiffness], |_, motor| {
+            motor.with_target_position(target as f32)
+        });
+        let joint = lift.joints[0];
+        app.world_mut()
+            .get_mut::<PrismaticJoint>(joint)
+            .unwrap()
+            .limits = Some(DistanceLimit::new(-0.02, 0.02));
+        run(&mut app, 5.0);
+        let mut fastest: f64 = 0.0;
+        for _ in 0..60 {
+            app.update();
+            fastest = fastest.max(speed(&app, lift.carriages[0]));
+            let at = height(&app, lift.carriages[0]);
+            assert!((at - rest).abs() < 1e-5, "{at}");
+        }
+        let forces = reaction(&app, joint);
+        let drive = f64::from(forces.motor_force());
+        let total = f64::from(forces.force().y);
+        println!(
+            "SLIDER LIMIT k={stiffness} drive={drive:.4} total={total:.4} speed={fastest:.1e}"
+        );
+        assert!(fastest < 1e-3, "{fastest}");
+        assert!(
+            (drive - stiffness * (target - rest)).abs() < 0.01,
+            "{drive}"
+        );
+        assert!((total - 2.0 * G).abs() < 0.01, "{total}");
+    }
+}
+
+/// A 200 kg hull on four sprung struts, each on a 5 kg foot with its own contact.
+fn strutted_hull(
+    app: &mut App,
+    at: RVector,
+    limits: Option<DistanceLimit>,
+) -> (Entity, Vec<Entity>) {
+    let hull = body(app, 200.0, 40.0, at + RVector::Y * 0.6);
+    let mut feet = vec![];
+    for (x, z) in [(0.8, 0.6), (0.8, -0.6), (-0.8, 0.6), (-0.8, -0.6)] {
+        let foot = body(app, 5.0, 0.08, at + RVector::new(x, 0.2, z));
+        app.world_mut()
+            .entity_mut(foot)
+            .insert((Collider::sphere(0.2), Friction::new(0.8)));
+        let mut joint = PrismaticJoint::new(hull, foot)
+            .with_slider_axis(Vec3::Y)
+            .with_local_anchor1(Vec3::new(x as f32, -0.4, z as f32))
+            .with_motor(linear_spring(2000.0, 300.0));
+        joint.limits = limits;
+        app.world_mut().spawn((joint, JointForces::new()));
+        feet.push(foot);
+    }
+    (hull, feet)
+}
+
+/// Contacts carry through the struts: each spring holds a quarter of the hull.
+#[test]
+fn sprung_struts_carry_a_hull_at_the_authored_stiffness() {
+    for substeps in [8, 64] {
+        let mut app = app(substeps);
+        floor(&mut app);
+        let (hull, feet) = strutted_hull(&mut app, RVector::ZERO, None);
+        run(&mut app, 20.0);
+        for foot in feet {
+            let stroke = height(&app, foot) - height(&app, hull) + 0.4;
+            let softness = 2000.0 * stroke / (50.0 * G);
+            println!("STRUT substeps={substeps} softness={softness:.4}");
+            assert!((softness - 1.0).abs() < 0.01, "{softness}");
+        }
+    }
+}
+
+/// Struts whose springs cannot hold the hull rest on their stops, and do not chatter.
+#[test]
+fn struts_on_their_stops_carry_a_hull() {
+    let mut app = app(8);
+    floor(&mut app);
+    let limits = Some(DistanceLimit::new(-0.05, 0.02));
+    let (hull, feet) = strutted_hull(&mut app, RVector::ZERO, limits);
+    run(&mut app, 10.0);
+    let mut fastest: f64 = 0.0;
+    for _ in 0..60 {
+        app.update();
+        fastest = fastest.max(speed(&app, hull));
+    }
+    for foot in feet {
+        let stroke = height(&app, foot) - height(&app, hull) + 0.4;
+        println!("STRUT STOP stroke={stroke:.6} speed={fastest:.1e}");
+        assert!((stroke - 0.02).abs() < 1e-4, "{stroke}");
+    }
+    assert!(fastest < 1e-3, "{fastest}");
+}
+
+/// A slider without a drive falls freely along its axis, and a driven mechanism beside
+/// it changes no bit of its motion.
+#[test]
+fn undriven_sliders_are_left_alone() {
+    let run_once = |beside: bool| {
+        let mut app = app(8);
+        let lift = lift(&mut app, &[1.0], |_, mut motor| {
+            motor.set_enabled(false);
+            motor
+        });
+        if beside {
+            strutted_hull(&mut app, RVector::X * 50.0, None);
+        }
+        run(&mut app, 1.0);
+        let entity = app.world().entity(lift.carriages[0]);
+        (
+            entity.get::<Position>().unwrap().0,
+            entity.get::<Rotation>().unwrap().0,
+            entity.get::<LinearVelocity>().unwrap().0,
+        )
+    };
+    let (position, rotation, velocity) = run_once(false);
+    let bits = |(p, r, v): (RVector, Quat, Vec3)| {
+        (
+            p.to_array().map(f64::to_bits),
+            r.to_array().map(f32::to_bits),
+            v.to_array().map(f32::to_bits),
+        )
+    };
+    println!("UNDRIVEN {:x?}", bits((position, rotation, velocity)));
+    // Semi-implicit Euler: after n substeps v = g h n and y = g h^2 n (n + 1) / 2.
+    let h = 1.0 / (HZ * 8.0);
+    let fallen = f64::from(-velocity.y);
+    let n = (fallen / (G * h)).round();
+    assert!(
+        n > 400.0 && (fallen / (G * h * n) - 1.0).abs() < 1e-4,
+        "{fallen}"
+    );
+    let exact = G * h * h * n * (n + 1.0) / 2.0;
+    assert!(
+        (-position.y / exact - 1.0).abs() < 1e-3,
+        "{position} {exact}"
+    );
+    assert_eq!(bits(run_once(true)), bits((position, rotation, velocity)));
 }
 
 /// The same mechanism gives the same bits, run after run and however the joints are
@@ -658,16 +982,28 @@ fn driven_mechanisms_repeat_bit_for_bit() {
                 .with_max_torque(if index == 2 { 1.0 } else { 50.0 });
             joint.with_motor(motor)
         });
+        let lift = lift(&mut app, &[450.0, 300.0, 150.0], |index, motor| {
+            motor.with_max_force(if index == 1 { 2.0 } else { 50.0 })
+        });
+        let limits = Some(DistanceLimit::new(-0.05, 0.02));
+        let (strutted, feet) = strutted_hull(&mut app, RVector::Z * 5.0, limits);
         if repack {
-            for joint in [chain.joints[4], chain.joints[1]] {
+            for joint in [
+                chain.joints[4],
+                chain.joints[1],
+                lift.joints[2],
+                lift.joints[0],
+            ] {
                 app.world_mut().entity_mut(joint).insert(Marker);
                 app.world_mut().entity_mut(joint).remove::<Marker>();
             }
         }
         run(&mut app, 3.0);
         arms.into_iter()
-            .chain([hull])
+            .chain([hull, strutted])
             .chain(chain.links)
+            .chain(lift.carriages)
+            .chain(feet)
             .map(|body| {
                 let entity = app.world().entity(body);
                 (
@@ -794,7 +1130,12 @@ fn a_steered_rover_drives_a_circle() {
 #[ignore = "a measurement, not a verdict"]
 fn cost_table() {
     use std::time::Instant;
-    for (name, rovers, arms) in [("empty", 0, 0), ("rovers", 20, 0), ("arms", 0, 20)] {
+    for (name, rovers, arms, hulls) in [
+        ("empty", 0, 0, 0),
+        ("rovers", 20, 0, 0),
+        ("arms", 0, 20, 0),
+        ("struts", 0, 0, 20),
+    ] {
         let mut app = app(8);
         floor(&mut app);
         for index in 0..rovers {
@@ -802,6 +1143,9 @@ fn cost_table() {
         }
         for _ in 0..arms {
             chain(&mut app, 7, |_, joint| joint);
+        }
+        for index in 0..hulls {
+            strutted_hull(&mut app, RVector::Z * (4.0 * index as f64), None);
         }
         run(&mut app, 1.0);
         let mut times: Vec<f64> = (0..300)

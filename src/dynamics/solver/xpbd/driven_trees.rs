@@ -1,9 +1,9 @@
-//! Position drives of revolute joints, solved together with the joints they act through.
+//! Position drives of hinges and sliders, solved together with the joints they act through.
 //!
-//! An implicit spring-damper answers to the inertia that its torque moves. That is not
-//! the inertia of the two bodies of its joint: the hinge pins one to the other, and
+//! An implicit spring-damper answers to the inertia that its effort moves. That is not
+//! the inertia of the two bodies of its joint: the joint pins one to the other, and
 //! every joint further out hangs its load on them. A drive that is sized from its two
-//! bodies alone divides its torque by a resistance that nothing produces, so it holds a
+//! bodies alone divides its effort by a resistance that nothing produces, so it holds a
 //! static load like a softer spring. The error grows with damping, with the substep and
 //! with the length of the chain.
 //!
@@ -15,8 +15,8 @@
 //! impulse = h * (stiffness * (error - h * w) + damping * (target_velocity - w))
 //! ```
 //!
-//! with `w` the hinge velocity at the end of the substep. At rest `w` is zero and the
-//! drive holds exactly `stiffness * error`, whatever it carries.
+//! with `w` the velocity of the joint's free axis at the end of the substep. At rest `w`
+//! is zero and the drive holds exactly `stiffness * error`, whatever it carries.
 //!
 //! Joints are eliminated from the leaves of the mechanism to its root. Each elimination
 //! folds the joint and everything beyond it into the response of the parent body, so the
@@ -24,18 +24,22 @@
 //! closes a loop is left out of the elimination. The response of the opened loop to its
 //! rows then gives its impulse exactly.
 //!
-//! Two things depend on the solution. A drive that exceeds its torque limit is replaced
+//! Two things depend on the solution. A drive that exceeds its limit is replaced
 //! by its limit, and a joint that would pass a hard stop is held at the stop. The
 //! mechanism is then solved again.
 //!
-//! Soft limits, slider drives, and spherical and distance joints are not part of this
-//! solve. The position projection and velocity relaxation that follow own them.
+//! A mechanism with a slider position drive is solved after contacts are warm started,
+//! with their impulses on the touched bodies. Whether a strut rests on its stop depends
+//! on what the ground carries. Every other mechanism is solved before.
+//!
+//! Soft limits, and spherical and distance joints are not part of this solve. The
+//! position projection and velocity relaxation that follow own them.
 //!
 //! The impulses found here open the drive's budget of the substep. Later passes only
-//! resist further changes of the hinge velocity with the drive's compliance.
+//! resist further changes of the axis velocity with the drive's compliance.
 
 use super::{
-    articulated::{self, JointKind, factorize, find, substitute},
+    articulated::{self, JointKind, factorize, find, substitute, warm_start_articulated},
     joints::*,
 };
 use crate::{
@@ -294,6 +298,8 @@ struct DrivenTree {
     /// The joints of the spanning tree in elimination order, leaves first, and then the
     /// joints that close a loop.
     joints: Vec<TreeJoint>,
+    /// Whether a slider position drive acts on it.
+    sprung: bool,
     /// Number of joints in the spanning tree.
     spanning: usize,
     /// Row-major factor of the closing joints' rows, seen through the spanning tree.
@@ -491,8 +497,8 @@ impl DrivenTree {
     }
 
     /// Hold drives at the limits they exceed and joints at the stops they would pass, and
-    /// release stops that pull. Each of these happens at most once per joint, so the
-    /// solve ends.
+    /// release stops that pull. A joint engages and releases its stop at most once, and
+    /// meets its drive's limit at most once before and once after, so the solve ends.
     fn update_limits(&mut self, solver_bodies: &SolverBodies, dt: f32) -> bool {
         let mut changed = false;
         for joint in &mut self.joints {
@@ -515,16 +521,17 @@ impl DrivenTree {
                         let h = f64::from(dt);
                         let lower = f64::from(stops.lower).max(0.0) / h;
                         let upper = f64::from(stops.upper).max(0.0) / h;
-                        if velocity < -lower {
-                            axis.stop = StopState::Engaged {
-                                velocity: -lower,
-                                sign: 1.0,
-                            };
+                        let engaged = if velocity < -lower {
+                            Some((-lower, 1.0))
                         } else if velocity > upper {
-                            axis.stop = StopState::Engaged {
-                                velocity: upper,
-                                sign: -1.0,
-                            };
+                            Some((upper, -1.0))
+                        } else {
+                            None
+                        };
+                        if let Some((velocity, sign)) = engaged {
+                            axis.stop = StopState::Engaged { velocity, sign };
+                            // At the stop the drive's law decides again what it asks for.
+                            axis.clamped = None;
                         }
                     }
                 }
@@ -541,19 +548,12 @@ impl DrivenTree {
 impl TreeJoint {
     /// The row of the joint's free axis.
     fn axis_index(&self) -> usize {
-        if self.kind == JointKind::Prismatic {
-            2
-        } else {
-            5
-        }
+        self.kind.axis_row()
     }
 
     /// Take over the joint's hard rows and what acts on its free axis.
     fn prepare(&mut self, gradients: &[[Vec3; 4]; 6], axis: Axis) {
         self.gradients = *gradients;
-        if self.kind == JointKind::Prismatic {
-            self.gradients[2] = [Vec3::ZERO; 4];
-        }
         if let Some(stops) = axis.stops {
             self.gradients[self.axis_index()] = stops.gradient;
         }
@@ -633,9 +633,14 @@ pub(super) fn install(app: &mut App) {
     app.init_resource::<DrivenTrees>();
     app.add_systems(
         SubstepSchedule,
-        solve_driven_trees
-            .after(IntegrationSystems::Velocity)
-            .before(SubstepSolverSystems::WarmStart),
+        (
+            solve_driven_trees::<false>
+                .after(IntegrationSystems::Velocity)
+                .before(SubstepSolverSystems::WarmStart),
+            solve_driven_trees::<true>
+                .in_set(SubstepSolverSystems::WarmStart)
+                .after(warm_start_articulated),
+        ),
     );
 }
 
@@ -668,6 +673,7 @@ impl DrivenTrees {
                 *tree = self.trees.len();
                 self.trees.push(DrivenTree::default());
             }
+            self.trees[*tree].sprung |= joint.kind == JointKind::Prismatic;
         }
 
         // Number the bodies of each tree and choose the joints that span it. A joint to
@@ -746,13 +752,12 @@ impl DrivenTrees {
         }
     }
 
-    /// The revolute joints of every driven mechanism.
-    pub(super) fn hinges(&self) -> impl Iterator<Item = Entity> {
+    /// The joints of every driven mechanism.
+    pub(super) fn joints(&self) -> impl Iterator<Item = (Entity, JointKind)> {
         self.trees
             .iter()
             .flat_map(|tree| &tree.joints)
-            .filter(|joint| joint.kind == JointKind::Revolute)
-            .map(|joint| joint.entity)
+            .map(|joint| (joint.entity, joint.kind))
     }
 }
 
@@ -814,11 +819,12 @@ impl TreeJoint {
     }
 }
 
-/// Solve every driven mechanism for the velocities at the end of the substep.
+/// Solve the driven mechanisms with or without a slider position drive for the
+/// velocities at the end of the substep.
 ///
 /// Poses have not changed since the joints last prepared their velocity rows, so those
 /// gradients are current.
-fn solve_driven_trees(
+fn solve_driven_trees<const SPRUNG: bool>(
     mut driven: ResMut<DrivenTrees>,
     mut solver_bodies: ResMut<SolverBodies>,
     mut fixed: Query<&mut FixedJointSolverData>,
@@ -827,7 +833,7 @@ fn solve_driven_trees(
     time: Res<Time>,
 ) {
     let dt = time.delta_secs();
-    for tree in &mut driven.trees {
+    for tree in driven.trees.iter_mut().filter(|tree| tree.sprung == SPRUNG) {
         for body in &mut tree.bodies {
             body.mass = solver_bodies
                 .get_inertia(body.index)
@@ -845,11 +851,19 @@ fn solve_driven_trees(
                 }
                 JointKind::Prismatic => {
                     if let Ok((slider, data)) = sliders.get(joint.entity) {
+                        let inertias = joint.solver_bodies.map(|body| {
+                            solver_bodies
+                                .get_inertia(body)
+                                .unwrap_or(&SolverBodyInertia::DUMMY)
+                        });
                         let axis = Axis {
+                            drive: slider.axis_drive(state, inertias, data, dt),
                             stops: slider.stops(state, data),
                             ..Default::default()
                         };
-                        joint.prepare(&data.velocity_cache.gradients, axis);
+                        let mut gradients = data.velocity_cache.gradients;
+                        gradients[2] = data.slide(state).0;
+                        joint.prepare(&gradients, axis);
                     }
                 }
                 JointKind::Revolute => {
@@ -883,6 +897,11 @@ fn solve_driven_trees(
                 }
                 *axis += joint.row.known as f32;
             }
+            let velocity = joint.axis_velocity(&tree.bodies, &solver_bodies);
+            let drive = joint
+                .axis
+                .drive
+                .map(|drive| (drive, joint.axis.drive_impulse(velocity)));
             match joint.kind {
                 JointKind::Fixed => {
                     if let Ok(mut data) = fixed.get_mut(joint.entity) {
@@ -893,19 +912,14 @@ fn solve_driven_trees(
                     if let Ok((_, mut data)) = sliders.get_mut(joint.entity) {
                         data.record_velocity_impulse(&joint.gradients, impulse, dt);
                         data.record_stop_impulse(&joint.gradients[2], stop, dt);
+                        data.drive.open(drive);
                     }
                 }
                 JointKind::Revolute => {
                     if let Ok((_, mut data)) = hinges.get_mut(joint.entity) {
                         data.record_velocity_impulse(&joint.gradients, impulse, dt);
                         data.record_stop_impulse(&joint.gradients[5], stop, dt);
-                        let velocity = joint.axis_velocity(&tree.bodies, &solver_bodies);
-                        data.open_drive(
-                            joint
-                                .axis
-                                .drive
-                                .map(|drive| (drive, joint.axis.drive_impulse(velocity))),
-                        );
+                        data.drive.open(drive);
                         if joint.axis.rotor.is_some() {
                             data.velocity_cache.turn_rotor(velocity);
                         }

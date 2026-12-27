@@ -228,7 +228,12 @@ fn relax_joint_contact_velocities(
         dt,
         JointSolverPhase::PrepareVelocities,
     );
-    articulated.settle_drives(hinges.iter_mut().map(|(_, data, _)| &mut **data));
+    articulated.settle_drives(
+        sliders
+            .iter_mut()
+            .map(|(_, data, _)| data.drive_account())
+            .chain(hinges.iter_mut().map(|(_, data, _)| data.drive_account())),
+    );
     apply_xpbd_joint_pass::<FixedJoint>(
         &mut solver_bodies,
         &mut fixed,
@@ -266,7 +271,12 @@ fn relax_joint_contact_velocities(
             length_unit.0,
             dt,
         );
-        articulated.settle_drives(hinges.iter_mut().map(|(_, data, _)| &mut **data));
+        articulated.settle_drives(
+            sliders
+                .iter_mut()
+                .map(|(_, data, _)| data.drive_account())
+                .chain(hinges.iter_mut().map(|(_, data, _)| data.drive_account())),
+        );
         contacts.solve::<false>(&mut solver_bodies, &config, length_unit.0, dt);
         diagnostics.relax_velocities += start.elapsed();
         apply_xpbd_joint_pass::<FixedJoint>(

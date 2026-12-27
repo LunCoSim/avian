@@ -23,22 +23,7 @@ pub struct RevoluteJointSolverData {
     #[cfg(feature = "3d")]
     #[reflect(ignore)]
     #[cfg_attr(feature = "serialize", serde(skip))]
-    pub(super) velocity_motor_impulse: f64,
-    /// Where contact passes accumulate the impulse of this joint's velocity drive.
-    #[cfg(feature = "3d")]
-    #[reflect(ignore)]
-    #[cfg_attr(feature = "serialize", serde(skip))]
-    pub(in crate::dynamics::solver::xpbd) drive_slot: Option<usize>,
-    /// Whether this joint is solved as part of a mechanism with a position drive.
-    #[cfg(feature = "3d")]
-    #[reflect(ignore)]
-    #[cfg_attr(feature = "serialize", serde(skip))]
-    pub(in crate::dynamics::solver::xpbd) in_driven_tree: bool,
-    /// The drive's law this substep, once the mechanism has been solved with it.
-    #[cfg(feature = "3d")]
-    #[reflect(ignore)]
-    #[cfg_attr(feature = "serialize", serde(skip))]
-    opened_drive: Option<super::AxisDrive>,
+    pub(in crate::dynamics::solver::xpbd) drive: super::DriveState,
     pub(super) point_constraint: PointConstraintShared,
     #[cfg(feature = "2d")]
     pub(super) rotation_difference: f32,
@@ -219,23 +204,25 @@ impl XpbdConstraint<2> for RevoluteJoint {
             }
         }
         let driven = super::shared::is_velocity_drive(&self.motor)
-            || (data.in_driven_tree && super::shared::is_position_drive(&self.motor));
+            || (data.drive.in_driven_tree && super::shared::is_position_drive(&self.motor));
         if driven || super::shared::has_armature(self.armature) {
             rows[5].angular1 = -axis1;
             rows[5].angular2 = axis1;
         }
         super::shared::prepare_velocity_rows(inertias, &rows, &mut data.velocity_cache);
         let drive = data
-            .opened_drive
+            .drive
+            .opened
             .or_else(|| self.axis_drive([a, b], data, dt).filter(|_| driven));
         let axis_velocity = f64::from(axis1.dot(b.angular_velocity - a.angular_velocity));
         super::shared::prepare_velocity_axis(
             &mut data.velocity_cache,
+            5,
             drive,
-            data.opened_drive.is_some(),
+            data.drive.opened.is_some(),
             self.armature,
             axis_velocity,
-            data.velocity_motor_impulse,
+            data.drive.impulse,
         );
     }
     #[cfg(feature = "3d")]
@@ -259,16 +246,9 @@ impl RevoluteJointSolverData {
         self.total_limit_lagrange -= dt * gradient[3] * impulse;
     }
 
-    /// Forget the previous step's drive, and note whether a mechanism solves this one.
-    pub(crate) fn assign_drive(&mut self, in_driven_tree: bool) {
-        self.in_driven_tree = in_driven_tree;
-        self.opened_drive = None;
-    }
-
-    /// Take over the drive impulse that the mechanism was solved for this substep.
-    pub(crate) fn open_drive(&mut self, solved: Option<(super::AxisDrive, f64)>) {
-        self.opened_drive = solved.map(|(drive, _)| drive);
-        self.velocity_motor_impulse = solved.map_or(0.0, |(_, impulse)| impulse);
+    /// The rows that count the drive's impulses, and where contact passes leave them.
+    pub(crate) fn drive_account(&mut self) -> (&mut super::VelocityRowCache, Option<usize>) {
+        (&mut self.velocity_cache, self.drive.slot)
     }
 
     /// Adds a hard-row and motor velocity impulse to the reported joint reaction.
@@ -303,7 +283,7 @@ impl RevoluteJoint {
         super::AxisDrive::new(
             &self.motor,
             self.position_error(body1, body2, data),
-            data.velocity_cache.axis_mobility(),
+            data.velocity_cache.mobility(5),
             dt,
         )
     }
@@ -409,11 +389,11 @@ impl RevoluteJoint {
         let motor = &self.motor;
         #[cfg(feature = "3d")]
         {
-            if solver_data.opened_drive.is_some() {
+            if solver_data.drive.opened.is_some() {
                 // The mechanism has been solved with this drive.
                 return;
             }
-            solver_data.velocity_motor_impulse = 0.0;
+            solver_data.drive.impulse = 0.0;
         }
 
         if !motor.enabled {
@@ -458,7 +438,7 @@ impl RevoluteJoint {
 
         #[cfg(feature = "3d")]
         {
-            solver_data.velocity_motor_impulse = f64::from(delta_lagrange) / f64::from(dt);
+            solver_data.drive.impulse = f64::from(delta_lagrange) / f64::from(dt);
         }
         #[cfg(feature = "2d")]
         {

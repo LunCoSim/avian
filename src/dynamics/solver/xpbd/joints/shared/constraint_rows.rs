@@ -388,12 +388,12 @@ pub(crate) fn prepare_velocity_axis(
     });
 }
 
-fn is_saturated(impulse: f64, cap: f64) -> bool {
+pub(crate) fn is_saturated(impulse: f64, cap: f64) -> bool {
     impulse.abs() >= cap * (1.0 - 1e-6)
 }
 
 /// Softness of soft elements acting in parallel on one row.
-fn series_softness(drive: Option<f64>, rotor: Option<f64>) -> Option<f64> {
+pub(crate) fn series_softness(drive: Option<f64>, rotor: Option<f64>) -> Option<f64> {
     match (drive, rotor) {
         (None, None) => None,
         (Some(softness), None) | (None, Some(softness)) => Some(softness),

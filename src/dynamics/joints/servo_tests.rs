@@ -921,6 +921,140 @@ fn struts_on_their_stops_carry_a_hull() {
     assert!(fastest < 1e-3, "{fastest}");
 }
 
+/// What a landing leg of the lander below is made of.
+#[derive(Clone, Copy, Debug)]
+struct Leg {
+    name: &'static str,
+    limits: (f32, f32),
+    cap: f32,
+}
+
+const LEG_STIFFNESS: f64 = 85_000.0;
+
+struct Landing {
+    app: App,
+    hull: Entity,
+    legs: Vec<Entity>,
+    cap: f64,
+}
+
+impl Landing {
+    /// A 4000 kg hull comes down on four 180 kg sprung legs, 20 mm above the ground.
+    fn new(leg: Leg, speed: f32, substeps: u32) -> Self {
+        let mut app = app(substeps);
+        floor(&mut app);
+        let hull = body(&mut app, 4000.0, 6000.0, RVector::Y * 2.0);
+        let mut legs = vec![];
+        for (x, z) in [(2.0, 0.0), (-2.0, 0.0), (0.0, 2.0), (0.0, -2.0)] {
+            let foot = body(&mut app, 180.0, 60.0, RVector::new(x, 0.12, z));
+            app.world_mut()
+                .entity_mut(foot)
+                .insert((Collider::cylinder(0.4, 0.2), Friction::new(0.8)));
+            app.world_mut().spawn(
+                PrismaticJoint::new(hull, foot)
+                    .with_slider_axis(Vec3::Y)
+                    .with_local_anchor1(Vec3::new(x as f32, -1.88, z as f32))
+                    .with_limits(leg.limits.0, leg.limits.1)
+                    .with_motor(linear_spring(LEG_STIFFNESS, 19_000.0).with_max_force(leg.cap)),
+            );
+            legs.push(foot);
+        }
+        for body in legs.iter().chain([&hull]) {
+            app.world_mut().entity_mut(*body).insert((
+                LinearVelocity(Vec3::NEG_Y * speed),
+                SpeculativeCcd::new(1.0),
+            ));
+        }
+        Self {
+            app,
+            hull,
+            legs,
+            cap: f64::from(leg.cap),
+        }
+    }
+
+    fn stroke(&self, leg: Entity) -> f64 {
+        let along = self.app.world().get::<Rotation>(self.hull).unwrap().0 * Vec3::Y;
+        let [hull, foot] =
+            [self.hull, leg].map(|body| self.app.world().get::<Position>(body).unwrap().0);
+        (foot - hull).dot(along.as_dvec3()) + 1.88
+    }
+
+    /// Energy that the springs hold.
+    fn stored(&self) -> f64 {
+        let stored = |leg: &Entity| {
+            // Beyond the force limit a spring holds `cap` for every metre.
+            let stroke = self.stroke(*leg).abs();
+            let linear = stroke.min(self.cap / LEG_STIFFNESS);
+            0.5 * LEG_STIFFNESS * linear * linear + self.cap * (stroke - linear).max(0.0)
+        };
+        self.legs.iter().map(stored).sum()
+    }
+
+    /// Kinetic energy, weight and what the springs hold.
+    fn energy(&self) -> f64 {
+        let hull = core::iter::once((self.hull, 4000.0, 6000.0));
+        let legs = self.legs.iter().map(|leg| (*leg, 180.0, 60.0));
+        let motion = |(body, mass, inertia): (Entity, f64, f64)| {
+            let entity = self.app.world().entity(body);
+            let v = entity.get::<LinearVelocity>().unwrap().0.as_dvec3();
+            let w = entity.get::<AngularVelocity>().unwrap().0.as_dvec3();
+            0.5 * mass * v.length_squared()
+                + 0.5 * inertia * w.length_squared()
+                + mass * G * height(&self.app, body)
+        };
+        hull.chain(legs).map(motion).sum::<f64>() + self.stored()
+    }
+}
+
+/// Springs, dampers, stops and contacts only take energy out of a landing. The hull leaves
+/// the ground with no more than its springs held, and a symmetric landing stays in place.
+#[test]
+fn landings_on_sprung_legs_gain_no_energy() {
+    let leg = |name, limits, cap| Leg { name, limits, cap };
+    for leg in [
+        leg("free stroke", (-0.5, 1.5), f32::MAX),
+        leg("stop", (-0.05, 0.02), f32::MAX),
+        leg("force limit", (-0.05, 1.5), 40_000.0),
+        leg("force limit and stop", (-0.05, 0.02), 12_000.0),
+    ] {
+        for (substeps, speed) in [8, 64]
+            .into_iter()
+            .flat_map(|substeps| [1.5, 3.7, 7.4].map(|speed| (substeps, speed)))
+        {
+            let mut landing = Landing::new(leg, speed, substeps);
+            let start = landing.energy();
+            let (mut lowest, mut rise) = (start, 0.0f64);
+            let (mut stored, mut rebound, mut stroke, mut aside) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for _ in 0..300 {
+                landing.app.update();
+                let energy = landing.energy();
+                rise = rise.max(energy - lowest);
+                lowest = lowest.min(energy);
+                stored = stored.max(landing.stored());
+                for leg in &landing.legs {
+                    stroke = stroke.max(landing.stroke(*leg));
+                }
+                let hull = landing.app.world().entity(landing.hull);
+                let up = f64::from(hull.get::<LinearVelocity>().unwrap().y.max(0.0));
+                rebound = rebound.max(0.5 * 4000.0 * up * up);
+                let at = hull.get::<Position>().unwrap().0;
+                aside = aside.max(at.x.hypot(at.z));
+            }
+            println!(
+                "LANDING {} substeps={substeps} speed={speed} start={start:.0} J rise={rise:.3} J stored={stored:.0} J rebound={rebound:.1} J stroke={stroke:.3} aside={:.2} mm",
+                leg.name,
+                aside * 1e3,
+            );
+            assert!(rise < 1e-5 * start);
+            assert!(rebound <= stored);
+            assert!(stroke < f64::from(leg.limits.1) + 1e-3);
+            // One rigid hull with these feet slides half a metre.
+            assert!(aside < 0.015);
+        }
+    }
+}
+
 /// A slider without a drive falls freely along its axis, and a driven mechanism beside
 /// it changes no bit of its motion.
 #[test]

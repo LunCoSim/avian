@@ -246,6 +246,13 @@ impl RevoluteJointSolverData {
         self.total_limit_lagrange -= dt * gradient[3] * impulse;
     }
 
+    /// The row of the free axis as `[linear1, linear2, angular1, angular2]` at the bodies'
+    /// current poses.
+    pub(crate) fn axis_gradient(&self, [body1, _]: [&SolverBody; 2]) -> [Vec3; 4] {
+        let axis = body1.delta_rotation * self.a1;
+        [Vec3::ZERO, Vec3::ZERO, -axis, axis]
+    }
+
     /// The rows that count the drive's impulses, and where contact passes leave them.
     pub(crate) fn drive_account(&mut self) -> (&mut super::VelocityRowCache, Option<usize>) {
         (&mut self.velocity_cache, self.drive.slot)
@@ -297,9 +304,8 @@ impl RevoluteJoint {
     ) -> Option<super::JointStops> {
         let limits = self.angle_limit.filter(|_| self.limit_compliance == 0.0)?;
         let angle = Self::angle(body1, body2, data);
-        let axis = body1.delta_rotation * data.a1;
         Some(super::JointStops {
-            gradient: [Vec3::ZERO, Vec3::ZERO, -axis, axis],
+            gradient: data.axis_gradient([body1, body2]),
             lower: angle - limits.min,
             upper: limits.max - angle,
         })

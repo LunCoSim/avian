@@ -29,6 +29,8 @@
 //! drives of a mechanism with a slider position drive are therefore solved after contacts
 //! are warm started. The warm start then acts on the touched bodies alone, and the
 //! drives' solve passes it on.
+//! From then on the response has the stops and drives in the states of that solve, and
+//! the mechanism and its contacts are solved in turn until both agree.
 //!
 //! Slider drives towards a speed alone, hinge limits, compliant rows, and spherical and
 //! distance joints are not part of the response. Their existing passes still own them.
@@ -65,6 +67,12 @@ const LOCKED_CONTACT: f32 = 1e-5;
 
 /// Most joint stops one mechanism can reach in one step.
 const MAX_STOPS: usize = 16;
+
+/// Most times that sprung mechanisms and their contacts are solved again after a pass.
+const SETTLE_PASSES: usize = 32;
+
+/// Velocity change, in metres per second, below which a pass has settled its contacts.
+const SETTLED_CONTACT: f32 = 1e-4;
 
 /// Relative speed, in metres per second, below which a slider moving away from
 /// its stop is still resting on it. It covers the rounding of `f32` velocities.
@@ -135,6 +143,28 @@ impl JointKind {
     }
 }
 
+/// What a contact finds on the free axis of a joint in a sprung mechanism.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum AxisState {
+    /// The drive, if any, follows its law.
+    #[default]
+    Open,
+    /// The drive is at its limit and gives no more.
+    Limited,
+    /// The axis is held at its stop.
+    Stopped,
+}
+
+/// What a sprung mechanism's solve and contact passes tell each other about an axis.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct SprungAxis {
+    pub(super) state: AxisState,
+    /// Impulses of contact passes on the drive and rotor, and on the stop, that the
+    /// solve has not counted yet.
+    pub(super) drive: f32,
+    pub(super) stop: f32,
+}
+
 /// The hard rows of one joint at the start of the step.
 #[derive(Clone, Copy, Debug)]
 struct JointRows {
@@ -146,8 +176,10 @@ struct JointRows {
     /// Softness of the free-axis row from a drive below its limit and an
     /// armature, acting in parallel.
     drive: Option<f64>,
-    /// Whether the joint is a slider with a position drive.
-    slider_drive: bool,
+    /// Softness of the free-axis row once its drive is at its limit.
+    limited: Option<f64>,
+    /// Whether a slider position drive acts on the joint's mechanism.
+    sprung: bool,
     /// Gradients as `[linear1, linear2, angular1, angular2]`.
     gradients: [[Vec3; 4]; 6],
     /// A stop this step may reach: its row and the sign its impulse must have.
@@ -174,6 +206,8 @@ struct Mechanism {
     /// Whether a slider position drive acts on it, so that its drives are solved after
     /// contacts are warm started.
     sprung: bool,
+    /// The state of each joint's free axis, if the mechanism is sprung.
+    axes: Vec<AxisState>,
     /// Joints with a stop row, by stop bit.
     stops: Vec<usize>,
     /// Inverse mass of each body.
@@ -189,6 +223,8 @@ struct Mechanism {
 /// The response of a mechanism with one set of engaged stops.
 #[derive(Clone, Debug, Default)]
 struct MechanismSolve {
+    /// The state of each joint's free axis in a sprung mechanism.
+    axes: Vec<AxisState>,
     /// Bit `k` set when the stop of `Mechanism::stops[k]` is a row.
     engaged: u32,
     /// `(joint, row)` of each factored row, with the drive rows last.
@@ -227,6 +263,9 @@ impl Mechanism {
             self.stops.len() <= MAX_STOPS,
             "a mechanism may reach at most {MAX_STOPS} joint stops in one step"
         );
+        if self.sprung {
+            self.axes.resize(self.joints.len(), AxisState::Open);
+        }
         self.pending.clear();
         self.pending.resize(self.contact_bodies, [Vec3::ZERO; 2]);
         self.solves.clear();
@@ -306,7 +345,7 @@ impl Mechanism {
         if let Some(index) = self
             .solves
             .iter()
-            .position(|solve| solve.engaged == engaged)
+            .position(|solve| solve.engaged == engaged && solve.axes == self.axes)
         {
             return index;
         }
@@ -322,15 +361,38 @@ impl Mechanism {
         engaged: u32,
         solver_bodies: &mut SolverBodies,
         drive_impulses: &mut [f32],
+        sprung_axes: &mut [SprungAxis],
     ) {
         if self.solves[self.current].engaged != engaged {
-            self.flush(solver_bodies, drive_impulses);
+            self.flush(solver_bodies, drive_impulses, sprung_axes);
             self.current = self.solve_index(engaged);
+        }
+    }
+
+    /// Switch contact passes to the axis states that a sprung mechanism was solved for.
+    fn adopt(&mut self, axes: &[SprungAxis]) {
+        for (state, joint) in self.axes.iter_mut().zip(&self.joints) {
+            *state = axes[joint.slot].state;
+        }
+        self.current = self.solve_index(0);
+    }
+
+    /// Softness of the row of a joint's free axis, if it is a soft row.
+    fn axis_softness(&self, joint: usize) -> Option<f64> {
+        match self.axes.get(joint) {
+            Some(AxisState::Limited) => self.joints[joint].limited,
+            Some(AxisState::Stopped) => None,
+            Some(AxisState::Open) | None => self.joints[joint].drive,
         }
     }
 
     /// Whether `row` of the joint is a stop, and is engaged.
     fn stop_state(&self, engaged: u32, joint: usize, row: usize) -> Option<bool> {
+        if let Some(state) = self.axes.get(joint) {
+            let kind = self.joints[joint].kind;
+            return (kind != JointKind::Fixed && row == kind.axis_row())
+                .then_some(*state == AxisState::Stopped);
+        }
         self.joints[joint].stop.filter(|(stop, _)| *stop == row)?;
         let bit = self.stops.iter().position(|index| *index == joint);
         Some(bit.is_some_and(|bit| engaged & (1 << bit) != 0))
@@ -341,6 +403,7 @@ impl Mechanism {
         let mass = &self.mass;
         let mut solve = MechanismSolve {
             engaged,
+            axes: self.axes.clone(),
             ..Default::default()
         };
         // Each row's `W Jᵀ`, with the local index of the body on each side.
@@ -353,8 +416,9 @@ impl Mechanism {
                 for row in 0..6 {
                     let stop = self.stop_state(engaged, joint_index, row);
                     // An engaged stop holds the axis against its drive.
-                    let driven =
-                        row == joint.kind.axis_row() && joint.drive.is_some() && stop != Some(true);
+                    let driven = row == joint.kind.axis_row()
+                        && self.axis_softness(joint_index).is_some()
+                        && stop != Some(true);
                     if driven != drives || (stop == Some(false) && !driven) {
                         continue;
                     }
@@ -390,7 +454,7 @@ impl Mechanism {
                 solve.factor[i * count + j] = value;
             }
             if i >= solve.hard_rows {
-                let softness = self.joints[solve.rows[i].0].drive.unwrap_or_default();
+                let softness = self.axis_softness(solve.rows[i].0).unwrap_or_default();
                 solve.factor[i * count + i] += softness;
             }
         }
@@ -473,7 +537,12 @@ impl Mechanism {
     }
 
     /// Pass the impulses of a contact pass on to the joints and remaining bodies.
-    fn flush(&mut self, solver_bodies: &mut SolverBodies, drive_impulses: &mut [f32]) {
+    fn flush(
+        &mut self,
+        solver_bodies: &mut SolverBodies,
+        drive_impulses: &mut [f32],
+        sprung_axes: &mut [SprungAxis],
+    ) {
         let contacts = self.contact_bodies;
         if self.pending.iter().all(|p| *p == [Vec3::ZERO; 2]) {
             return;
@@ -502,9 +571,14 @@ impl Mechanism {
             let joint = &mut self.joints[*joint];
             if row >= solve.hard_rows {
                 joint.impulse[*joint_row] += impulse;
-                drive_impulses[joint.slot] += impulse;
-            } else if joint.stop.is_some_and(|(stop, _)| stop == *joint_row) {
+                if self.sprung {
+                    sprung_axes[joint.slot].drive += impulse;
+                } else {
+                    drive_impulses[joint.slot] += impulse;
+                }
+            } else if joint.kind != JointKind::Fixed && *joint_row == joint.kind.axis_row() {
                 joint.stop_impulse += impulse;
+                sprung_axes[joint.slot].stop += impulse;
             } else {
                 joint.impulse[*joint_row] += impulse;
             }
@@ -675,6 +749,8 @@ pub(crate) struct ArticulatedContacts {
     joints: Vec<JointRows>,
     /// Impulse of each joint's drive that its solver data has not counted yet.
     drive_impulses: Vec<f32>,
+    /// The free axis of each joint, for the solve of sprung mechanisms.
+    sprung_axes: Vec<SprungAxis>,
     /// Mechanism root of each solver body.
     parents: Vec<u32>,
     solution: Vec<f64>,
@@ -683,6 +759,10 @@ pub(crate) struct ArticulatedContacts {
 }
 
 impl ArticulatedContacts {
+    pub(super) fn sprung_axes(&mut self) -> &mut [SprungAxis] {
+        &mut self.sprung_axes
+    }
+
     /// Count drive impulses applied by contact passes against the drives' budgets.
     pub(crate) fn settle_drives<'a>(
         &mut self,
@@ -702,13 +782,79 @@ impl ArticulatedContacts {
         config: &SolverConfig,
         length_unit: f32,
         dt: f32,
-    ) {
+    ) -> f32 {
         let overlap_speed = config.max_overlap_solve_speed * length_unit;
         self.run(
             solver_bodies,
             constraints,
             ContactPass::Relaxed { dt, overlap_speed },
-        );
+        )
+    }
+
+    /// Solve sprung mechanisms and their contacts for the velocities that
+    /// [`Self::relax`] left them, whose last pass changed them by `change`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn settle_relaxed(
+        &mut self,
+        driven: &mut DrivenTrees,
+        solver_bodies: &mut SolverBodies,
+        constraints: &mut [&mut ContactConstraint],
+        change: f32,
+        config: &SolverConfig,
+        length_unit: f32,
+        dt: f32,
+    ) {
+        let overlap_speed = config.max_overlap_solve_speed * length_unit;
+        let pass = ContactPass::Relaxed { dt, overlap_speed };
+        self.settle_sprung(driven, solver_bodies, constraints, pass, change, dt);
+    }
+
+    /// Solve the sprung mechanisms whose axis states the last contact pass ended. Returns
+    /// whether there were any.
+    pub(super) fn resettle(
+        &mut self,
+        driven: &mut DrivenTrees,
+        solver_bodies: &mut SolverBodies,
+        dt: f32,
+    ) -> bool {
+        let changed = driven.resettle(solver_bodies, &mut self.sprung_axes, dt);
+        if changed {
+            self.adopt_axes();
+        }
+        changed
+    }
+
+    /// Switch contact passes to the axis states that sprung mechanisms were solved for.
+    pub(super) fn adopt_axes(&mut self) {
+        for mechanism in self.mechanisms.iter_mut().filter(|m| m.sprung) {
+            mechanism.adopt(&self.sprung_axes);
+        }
+    }
+
+    /// Solve sprung mechanisms and their contacts in turn until neither changes the other.
+    ///
+    /// A contact pass answers for the axis states it started from, and visits each contact
+    /// once. An impact ends those states and loads all legs of a mechanism together.
+    fn settle_sprung(
+        &mut self,
+        driven: &mut DrivenTrees,
+        solver_bodies: &mut SolverBodies,
+        constraints: &mut [&mut ContactConstraint],
+        pass: ContactPass,
+        mut change: f32,
+        dt: f32,
+    ) {
+        for _ in 0..SETTLE_PASSES {
+            let resettled = self.resettle(driven, solver_bodies, dt);
+            if !resettled && change <= SETTLED_CONTACT {
+                return;
+            }
+            change = self.visit(solver_bodies, constraints, pass, true);
+            if change <= SETTLED_CONTACT {
+                break;
+            }
+        }
+        driven.absorb(solver_bodies, &mut self.sprung_axes);
     }
 
     /// Choose each mechanism's engaged stops for one pass, from the velocities and
@@ -763,7 +909,12 @@ impl ArticulatedContacts {
         for (mechanism, load) in self.mechanisms.iter_mut().zip(loads.iter()) {
             if !mechanism.stops.is_empty() {
                 let engaged = mechanism.choose_stops(load, solver_bodies);
-                mechanism.engage(engaged, solver_bodies, &mut self.drive_impulses);
+                mechanism.engage(
+                    engaged,
+                    solver_bodies,
+                    &mut self.drive_impulses,
+                    &mut self.sprung_axes,
+                );
             }
         }
     }
@@ -773,13 +924,34 @@ impl ArticulatedContacts {
         solver_bodies: &mut SolverBodies,
         constraints: &mut [&mut ContactConstraint],
         pass: ContactPass,
-    ) {
+    ) -> f32 {
         debug_assert_eq!(self.contacts.len(), constraints.len());
         if constraints.is_empty() {
-            return;
+            return 0.0;
         }
         self.engage_stops(solver_bodies, constraints);
+        self.visit(solver_bodies, constraints, pass, false)
+    }
+
+    /// Visit the contacts once, or only those of sprung mechanisms. Returns the largest
+    /// velocity change that a contact of a sprung mechanism gave its bodies.
+    fn visit(
+        &mut self,
+        solver_bodies: &mut SolverBodies,
+        constraints: &mut [&mut ContactConstraint],
+        pass: ContactPass,
+        only_sprung: bool,
+    ) -> f32 {
+        let mut change = 0.0f32;
         for index in self.order.iter().copied() {
+            let slots = self.contacts[index].slots;
+            let sprung = slots
+                .iter()
+                .flatten()
+                .any(|(mechanism, _)| self.mechanisms[*mechanism].sprung);
+            if only_sprung && !sprung {
+                continue;
+            }
             let constraint = &mut *constraints[index];
             let contact = &mut self.contacts[index];
             let mut response = contact.response(&self.mechanisms);
@@ -859,6 +1031,18 @@ impl ArticulatedContacts {
                 continue;
             }
             // The two touched bodies already moved. Move the other contact bodies.
+            if sprung {
+                for (side, [linear, angular]) in total.into_iter().enumerate() {
+                    if contact.slots[side].is_some() {
+                        let [v, w] = response[side][side].apply([linear, angular]);
+                        let arm = constraint
+                            .points
+                            .first()
+                            .map_or(0.0, |point| [point.anchor1, point.anchor2][side].length());
+                        change = change.max(v.length() + arm * w.length());
+                    }
+                }
+            }
             for (side, impulse) in total.into_iter().enumerate() {
                 let Some((mechanism, slot)) = contact.slots[side].filter(|_| !alone[side]) else {
                     continue;
@@ -877,8 +1061,13 @@ impl ArticulatedContacts {
             }
         }
         for mechanism in &mut self.mechanisms {
-            mechanism.flush(solver_bodies, &mut self.drive_impulses);
+            mechanism.flush(
+                solver_bodies,
+                &mut self.drive_impulses,
+                &mut self.sprung_axes,
+            );
         }
+        change
     }
 }
 
@@ -988,7 +1177,8 @@ fn collect_rows<J>(
                 bodies,
                 slot: output.len(),
                 drive,
-                slider_drive: false,
+                limited: None,
+                sprung: false,
                 gradients,
                 stop,
                 impulse: [0.0; 6],
@@ -1048,6 +1238,7 @@ fn prepare_mechanisms(
     let ArticulatedContacts {
         joints,
         drive_impulses,
+        sprung_axes,
         parents,
         ..
     } = &mut *articulated;
@@ -1111,6 +1302,9 @@ fn prepare_mechanisms(
         }
     }
 
+    for (slot, joint) in joints.iter_mut().enumerate() {
+        joint.slot = slot;
+    }
     build_driven_trees(
         &mut driven,
         joints,
@@ -1118,14 +1312,18 @@ fn prepare_mechanisms(
         &mut sliders,
         &mut hinges,
         &solver_bodies,
+        substep,
     );
     articulated_slots(&mut sliders, &mut hinges, joints);
     drive_impulses.clear();
     drive_impulses.resize(joints.len(), 0.0);
+    sprung_axes.clear();
+    sprung_axes.resize(joints.len(), SprungAxis::default());
 }
 
 /// Find the mechanisms that a position drive acts on, and tell their hinges and sliders
-/// that the mechanism's solve owns their drives.
+/// that the mechanism's solve owns their drives. In a sprung mechanism every hinge and
+/// slider also gives contacts its free axis, for whatever state the solve finds it in.
 fn build_driven_trees(
     driven: &mut DrivenTrees,
     joints: &mut [JointRows],
@@ -1133,12 +1331,13 @@ fn build_driven_trees(
     sliders: &mut JointQuery<PrismaticJoint, PrismaticJointSolverData>,
     hinges: &mut JointQuery<RevoluteJoint, RevoluteJointSolverData>,
     solver_bodies: &SolverBodies,
+    substep: f32,
 ) {
     let mechanism_joints: Vec<MechanismJoint> = joints
-        .iter_mut()
+        .iter()
         .map(|joint| {
             let movable = joint.bodies.map(|body| is_movable(solver_bodies, body));
-            joint.slider_drive = joint.kind == JointKind::Prismatic
+            let slider_drive = joint.kind == JointKind::Prismatic
                 && sliders
                     .get(joint.entity)
                     .is_ok_and(|(_, slider, _)| slider.has_position_drive());
@@ -1148,11 +1347,12 @@ fn build_driven_trees(
                     .is_ok_and(|(_, hinge, _)| hinge.has_position_drive());
             MechanismJoint {
                 entity: joint.entity,
+                slot: joint.slot,
                 kind: joint.kind,
                 bodies: joint.bodies,
                 movable,
                 root: find(parents, joint.bodies[usize::from(!movable[0])].0),
-                position_drive: joint.slider_drive || hinge_drive,
+                position_drive: slider_drive || hinge_drive,
             }
         })
         .collect();
@@ -1163,19 +1363,42 @@ fn build_driven_trees(
     for (_, _, mut data) in hinges.iter_mut() {
         data.drive.assign(false);
     }
-    for (joint, kind) in driven.joints() {
-        match kind {
-            JointKind::Fixed => {}
+    for (slot, sprung) in driven.joints() {
+        let joint = &mut joints[slot];
+        joint.sprung = sprung;
+        let state = joint
+            .bodies
+            .map(|index| solver_bodies.get(index).unwrap_or(&SolverBody::DUMMY));
+        let inertias = joint.bodies.map(|index| {
+            solver_bodies
+                .get_inertia(index)
+                .unwrap_or(&SolverBodyInertia::DUMMY)
+        });
+        let (gradient, drive, rotor) = match joint.kind {
+            JointKind::Fixed => continue,
             JointKind::Prismatic => {
-                if let Ok((_, _, mut data)) = sliders.get_mut(joint) {
-                    data.drive.assign(true);
-                }
+                let Ok((_, slider, mut data)) = sliders.get_mut(joint.entity) else {
+                    continue;
+                };
+                data.drive.assign(true);
+                let drive = slider.axis_drive(state, inertias, &data, substep);
+                (data.slide(state).0, drive, None)
             }
             JointKind::Revolute => {
-                if let Ok((_, _, mut data)) = hinges.get_mut(joint) {
-                    data.drive.assign(true);
-                }
+                let Ok((_, hinge, mut data)) = hinges.get_mut(joint.entity) else {
+                    continue;
+                };
+                data.drive.assign(true);
+                let drive = hinge.axis_drive(state, &data, substep);
+                let rotor = data.velocity_cache.rotor().map(|(softness, _)| softness);
+                (data.axis_gradient(state), drive, rotor)
             }
+        };
+        if sprung {
+            joint.gradients[joint.kind.axis_row()] = gradient;
+            joint.drive = series_softness(drive.map(|drive| drive.softness), rotor);
+            joint.limited = rotor;
+            joint.stop = None;
         }
     }
 }
@@ -1279,7 +1502,7 @@ fn prepare_contact_responses(
                 mechanism.bodies.push(body);
             }
         }
-        mechanism.sprung |= joint.slider_drive;
+        mechanism.sprung |= joint.sprung;
         mechanism.joints.push(*joint);
     }
     for mechanism in mechanisms.iter_mut() {
@@ -1326,8 +1549,9 @@ pub(super) fn warm_start_articulated(
 
 /// Couple joints and contacts before positions move. Otherwise a wheel stops at an
 /// obstacle while its chassis advances, and the position solve pulls the wheel in.
-fn solve_articulated(
+pub(super) fn solve_articulated(
     mut articulated: ResMut<ArticulatedContacts>,
+    mut driven: ResMut<DrivenTrees>,
     mut solver_bodies: ResMut<SolverBodies>,
     mut graph: ResMut<ConstraintGraph>,
     config: Res<SolverConfig>,
@@ -1337,19 +1561,31 @@ fn solve_articulated(
     let ArticulatedContacts {
         mechanisms,
         solution,
+        sprung_axes,
         ..
     } = &mut *articulated;
     for mechanism in mechanisms {
-        mechanism.project(&mut solver_bodies, solution);
+        if mechanism.sprung {
+            // Its solve has left no such velocities.
+            mechanism.adopt(sprung_axes);
+        } else {
+            mechanism.project(&mut solver_bodies, solution);
+        }
     }
+    let dt = time.delta_secs();
     let pass = ContactPass::Biased {
-        dt: time.delta_secs(),
+        dt,
         overlap_speed: config.max_overlap_solve_speed * length_unit.0,
     };
-    articulated.run(
+    let mut constraints = articulated_constraints(&mut graph);
+    let change = articulated.run(&mut solver_bodies, &mut constraints, pass);
+    articulated.settle_sprung(
+        &mut driven,
         &mut solver_bodies,
-        &mut articulated_constraints(&mut graph),
+        &mut constraints,
         pass,
+        change,
+        dt,
     );
 }
 
@@ -1404,7 +1640,7 @@ fn finish_articulated(
             JointKind::Prismatic => {
                 if let Ok(mut data) = sliders.get_mut(joint.entity) {
                     data.record_velocity_impulse(&joint.gradients, joint.impulse, substep);
-                    if data.drive.opened.is_some() {
+                    if joint.sprung || data.drive.opened.is_some() {
                         data.record_stop_impulse(&joint.gradients[2], joint.stop_impulse, substep);
                     }
                 }
@@ -1412,6 +1648,9 @@ fn finish_articulated(
             JointKind::Revolute => {
                 if let Ok(mut data) = hinges.get_mut(joint.entity) {
                     data.record_velocity_impulse(&joint.gradients, joint.impulse, substep);
+                    if joint.sprung {
+                        data.record_stop_impulse(&joint.gradients[5], joint.stop_impulse, substep);
+                    }
                 }
             }
         }

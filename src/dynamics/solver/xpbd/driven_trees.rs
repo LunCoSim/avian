@@ -32,14 +32,25 @@
 //! with their impulses on the touched bodies. Whether a strut rests on its stop depends
 //! on what the ground carries. Every other mechanism is solved before.
 //!
+//! The contacts of such a mechanism answer for the drives and stops as its solve found
+//! them: an engaged stop is a hard row of the response, and a drive at its limit gives
+//! nothing more. An impulse that the solve passed on through a stop can then only be taken
+//! back through that stop. A contact pass that ends one of these states is followed by
+//! another solve and another pass, until neither changes the other. The same happens at the
+//! poses that the substep reached, instead of passes over the joints, because a stop that
+//! closes during the substep stops its load there.
+//!
 //! Soft limits, and spherical and distance joints are not part of this solve. The
 //! position projection and velocity relaxation that follow own them.
 //!
-//! The impulses found here open the drive's budget of the substep. Later passes only
-//! resist further changes of the axis velocity with the drive's compliance.
+//! The impulses found here open the drive's budget of the substep. Velocity relaxation only
+//! resists further changes of the axis velocity with the drive's compliance.
 
 use super::{
-    articulated::{self, JointKind, factorize, find, substitute, warm_start_articulated},
+    articulated::{
+        self, ArticulatedContacts, AxisState, JointKind, SprungAxis, factorize, find,
+        solve_articulated, substitute, warm_start_articulated,
+    },
     joints::*,
 };
 use crate::{
@@ -57,6 +68,10 @@ use bevy::prelude::*;
 /// Pivots below this fraction of the mobility of the two free bodies are redundant
 /// rows. Gradients are `f32`, so what a redundant row leaves is about `1e-14`.
 const REDUNDANT_PIVOT: f64 = 1e-10;
+
+/// Velocity, in metres or radians per second, by which a drive may miss its law and a
+/// joint its stop before the mechanism is solved again. It covers `f32` velocities.
+const SETTLED: f64 = 1e-4;
 
 /// A linear and an angular part.
 type Spatial = [f64; 6];
@@ -191,12 +206,37 @@ struct Axis {
     clamped: Option<f64>,
     stops: Option<JointStops>,
     stop: StopState,
+    /// Impulse that the drive has given so far in this substep.
+    driven: f64,
+    /// Impulse that the stop has given so far in this substep.
+    stopped: f64,
 }
 
 impl Axis {
+    /// Impulse of the drive over the substep.
     fn drive_impulse(&self, velocity: f64) -> f64 {
         self.clamped
             .unwrap_or_else(|| self.drive.map_or(0.0, |drive| drive.impulse(velocity)))
+    }
+
+    /// The state in which a contact finds the axis.
+    fn state(&self) -> AxisState {
+        if matches!(self.stop, StopState::Engaged { .. }) {
+            AxisState::Stopped
+        } else if self.clamped.is_some() {
+            AxisState::Limited
+        } else {
+            AxisState::Open
+        }
+    }
+
+    /// Let a drive that is not at its limit resist changes from the axis velocity.
+    fn hold(&mut self, velocity: f64) {
+        if let Some(drive) = &mut self.drive
+            && !is_saturated(self.driven, drive.cap)
+        {
+            drive.target = velocity + drive.softness * self.driven;
+        }
     }
 
     fn rotor_impulse(&self, velocity: f64) -> f64 {
@@ -210,8 +250,10 @@ impl Axis {
 struct AxisRow {
     softness: f64,
     bias: f64,
-    /// Impulse that does not depend on the solution.
+    /// Impulse of the drive and the rotor that does not depend on the solution.
     known: f64,
+    /// What a stop that is no longer engaged takes back.
+    released: f64,
     active: bool,
 }
 
@@ -221,7 +263,8 @@ impl Axis {
             return AxisRow {
                 softness: 0.0,
                 bias: velocity,
-                known: self.drive_impulse(velocity) + self.rotor_impulse(velocity),
+                known: self.drive_impulse(velocity) - self.driven + self.rotor_impulse(velocity),
+                released: 0.0,
                 active: true,
             };
         }
@@ -229,23 +272,26 @@ impl Axis {
         let (mut stiffness, mut impulse) = (0.0, 0.0);
         if let Some(drive) = drive {
             stiffness += 1.0 / drive.softness;
-            impulse += drive.target / drive.softness;
+            impulse += drive.target / drive.softness - self.driven;
         }
         if let Some((softness, momentum)) = self.rotor {
             stiffness += 1.0 / softness;
             impulse += momentum;
         }
-        let known = self.clamped.unwrap_or_default();
+        let known = self.clamped.map_or(0.0, |clamped| clamped - self.driven);
+        let released = -self.stopped;
         if stiffness > 0.0 {
             AxisRow {
                 softness: 1.0 / stiffness,
                 bias: impulse / stiffness,
                 known,
+                released,
                 active: true,
             }
         } else {
             AxisRow {
                 known,
+                released,
                 ..Default::default()
             }
         }
@@ -255,6 +301,7 @@ impl Axis {
 #[derive(Clone, Copy, Debug)]
 struct TreeJoint {
     entity: Entity,
+    slot: usize,
     kind: JointKind,
     /// The body this joint is eliminated into and the body it hangs on it. The latter is
     /// absent for a joint to a body that nothing can move.
@@ -273,6 +320,11 @@ struct TreeJoint {
     axis: Axis,
     row: AxisRow,
     impulse: Spatial,
+    /// Velocity of the free axis after the last solve or contact pass.
+    velocity: f64,
+    /// Impulse of the substep so far, and the part of the stop, for the joint's report.
+    report: [f32; 6],
+    stop_report: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -395,11 +447,12 @@ impl DrivenTree {
             body.known = [0.0; 6];
         }
         for joint in &self.joints {
-            if joint.row.known != 0.0 {
+            let known = joint.row.known + joint.row.released;
+            if known != 0.0 {
                 // The rows are zero on an axis that is free but for the known impulse.
                 let row = joint.axis_index();
                 for (body, side) in joint.ends() {
-                    self.bodies[body].push(&joint.gradient(row, side), joint.row.known);
+                    self.bodies[body].push(&joint.gradient(row, side), known);
                 }
             }
         }
@@ -505,7 +558,7 @@ impl DrivenTree {
             let mut axis = joint.axis;
             match axis.stop {
                 StopState::Engaged { sign, .. } => {
-                    if joint.impulse[joint.axis_index()] * sign < 0.0 {
+                    if (axis.stopped + joint.impulse[joint.axis_index()]) * sign < 0.0 {
                         axis.stop = StopState::Released;
                     }
                 }
@@ -543,6 +596,117 @@ impl DrivenTree {
         }
         changed
     }
+
+    /// Solve the mechanism from its bodies' current velocities. What the joints gave
+    /// earlier in the substep counts, so the solution does not depend on how often, or
+    /// from which contact impulses, the mechanism was solved before.
+    fn settle(&mut self, solver_bodies: &mut SolverBodies, dt: f32) {
+        for joint in &mut self.joints {
+            let axis = Axis {
+                clamped: None,
+                stop: StopState::Free,
+                ..joint.axis
+            };
+            if joint.kind != JointKind::Fixed {
+                joint.set_axis(axis);
+            }
+        }
+        loop {
+            self.factor();
+            self.factor_closing();
+            self.solve(solver_bodies);
+            if !self.update_limits(solver_bodies, dt) {
+                break;
+            }
+        }
+        for index in 0..self.joints.len() {
+            let joint = &self.joints[index];
+            let velocity = joint.axis_velocity(&self.bodies, solver_bodies);
+            let joint = &mut self.joints[index];
+            joint.velocity = velocity;
+            let mut impulse = joint.impulse.map(|value| value as f32);
+            if joint.kind != JointKind::Fixed {
+                let row = joint.axis_index();
+                let mut stop = joint.row.released;
+                if matches!(joint.axis.stop, StopState::Engaged { .. }) {
+                    stop = joint.impulse[row];
+                    impulse[row] = 0.0;
+                }
+                impulse[row] += joint.row.known as f32;
+                joint.stop_report += stop as f32;
+                joint.axis.stopped += stop;
+                joint.axis.driven = joint.axis.drive_impulse(velocity);
+                if let Some((softness, momentum)) = &mut joint.axis.rotor {
+                    // The rotor is geared rigidly to the joint: it turns with the axis.
+                    *momentum = velocity / *softness;
+                }
+            }
+            for (total, impulse) in joint.report.iter_mut().zip(impulse) {
+                *total += impulse;
+            }
+        }
+        for body in &self.bodies {
+            let [x, y, z, rx, ry, rz] = body.velocity_change().map(|value| value as f32);
+            if let Some(state) = solver_bodies.get_mut(body.index) {
+                state.linear_velocity += Vec3::new(x, y, z);
+                state.angular_velocity += Vec3::new(rx, ry, rz);
+            }
+        }
+    }
+
+    /// Count the impulses of a contact pass on the drives, rotors and stops.
+    fn absorb(&mut self, solver_bodies: &SolverBodies, axes: &mut [SprungAxis]) {
+        for joint in &mut self.joints {
+            let contact = &mut axes[joint.slot];
+            let impulse = f64::from(core::mem::take(&mut contact.drive));
+            joint.axis.stopped += f64::from(core::mem::take(&mut contact.stop));
+            joint.velocity = joint.current_velocity(solver_bodies);
+            let mut stiffness = 0.0;
+            if let Some((softness, momentum)) = &mut joint.axis.rotor {
+                stiffness = 1.0 / *softness;
+                *momentum = joint.velocity / *softness;
+            }
+            if let Some(drive) = joint.axis.drive
+                && contact.state == AxisState::Open
+            {
+                joint.axis.driven += impulse / (1.0 + drive.softness * stiffness);
+            }
+        }
+    }
+
+    /// Whether every drive follows its law and every stop only pushes after the contact
+    /// pass that was last counted.
+    fn is_settled(&self, dt: f32) -> bool {
+        let h = f64::from(dt);
+        self.joints
+            .iter()
+            .filter(|joint| joint.kind != JointKind::Fixed)
+            .all(|joint| {
+                let axis = &joint.axis;
+                let velocity = joint.velocity;
+                let on_law = axis.drive.is_none_or(|drive| {
+                    (drive.impulse(velocity) - axis.driven).abs() * drive.softness <= SETTLED
+                });
+                let within = axis.stops.is_none_or(|stops| {
+                    velocity >= -f64::from(stops.lower).max(0.0) / h - SETTLED
+                        && velocity <= f64::from(stops.upper).max(0.0) / h + SETTLED
+                });
+                let pushes = match axis.stop {
+                    StopState::Engaged { sign, .. } => {
+                        let row = joint.axis_index();
+                        let mobility: f64 = joint
+                            .ends()
+                            .map(|(body, side)| {
+                                self.bodies[body].free_mobility(&joint.gradient(row, side))
+                            })
+                            .sum();
+                        axis.stopped * sign * mobility >= -SETTLED
+                    }
+                    StopState::Free | StopState::Released => true,
+                };
+                on_law && within && pushes
+            })
+    }
 }
 
 impl TreeJoint {
@@ -551,8 +715,21 @@ impl TreeJoint {
         self.kind.axis_row()
     }
 
+    /// The axis for a stage of the substep, from what acts on it at the current poses.
+    fn at_stage(&self, stage: Stage, axis: Axis) -> Axis {
+        match stage {
+            Stage::Drive => axis,
+            Stage::Relax => Axis {
+                stops: axis.stops,
+                ..self.axis
+            },
+        }
+    }
+
     /// Take over the joint's hard rows and what acts on its free axis.
     fn prepare(&mut self, gradients: &[[Vec3; 4]; 6], axis: Axis) {
+        self.report = [0.0; 6];
+        self.stop_report = 0.0;
         self.gradients = *gradients;
         if let Some(stops) = axis.stops {
             self.gradients[self.axis_index()] = stops.gradient;
@@ -598,6 +775,17 @@ impl TreeJoint {
         spatial(gradient[side], gradient[side + 2])
     }
 
+    /// Velocity of the free axis at the bodies' current velocities.
+    fn current_velocity(&self, solver_bodies: &SolverBodies) -> f64 {
+        let row = self.axis_index();
+        (0..2)
+            .map(|side| {
+                let velocity = body_velocity(solver_bodies, self.solver_bodies[side]);
+                dot(&self.gradient(row, side), &velocity)
+            })
+            .sum()
+    }
+
     /// Velocity of the free axis at the solution.
     fn axis_velocity(&self, bodies: &[TreeBody], solver_bodies: &SolverBodies) -> f64 {
         if self.row.active {
@@ -627,6 +815,8 @@ fn body_velocity(solver_bodies: &SolverBodies, body: SolverBodyIndex) -> Spatial
 #[derive(Resource, Default)]
 pub(crate) struct DrivenTrees {
     trees: Vec<DrivenTree>,
+    /// The joints of sprung mechanisms, sorted.
+    relaxed: Vec<Entity>,
 }
 
 pub(super) fn install(app: &mut App) {
@@ -634,12 +824,15 @@ pub(super) fn install(app: &mut App) {
     app.add_systems(
         SubstepSchedule,
         (
-            solve_driven_trees::<false>
+            solve_driven_trees
                 .after(IntegrationSystems::Velocity)
                 .before(SubstepSolverSystems::WarmStart),
-            solve_driven_trees::<true>
+            solve_sprung_trees
                 .in_set(SubstepSolverSystems::WarmStart)
                 .after(warm_start_articulated),
+            report_sprung_trees
+                .in_set(SubstepSolverSystems::SolveConstraints)
+                .after(solve_articulated),
         ),
     );
 }
@@ -648,6 +841,8 @@ pub(super) fn install(app: &mut App) {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MechanismJoint {
     pub entity: Entity,
+    /// Index of the joint among those of the step.
+    pub slot: usize,
     pub kind: JointKind,
     pub bodies: [SolverBodyIndex; 2],
     /// Which bodies an impulse can move.
@@ -663,6 +858,7 @@ impl DrivenTrees {
     /// The order follows `joints` alone, so it repeats whenever the joints do.
     pub(super) fn build(&mut self, joints: &[MechanismJoint], body_count: usize) {
         self.trees.clear();
+        self.relaxed.clear();
         if !joints.iter().any(|joint| joint.position_drive) {
             return;
         }
@@ -750,14 +946,69 @@ impl DrivenTrees {
                     .push(TreeJoint::new(&joints[index], parent, Some(child), 0));
             }
         }
+        let sprung = self.trees.iter().filter(|tree| tree.sprung);
+        self.relaxed = sprung
+            .flat_map(|tree| tree.joints.iter().map(|joint| joint.entity))
+            .collect();
+        self.relaxed.sort_unstable();
     }
 
-    /// The joints of every driven mechanism.
-    pub(super) fn joints(&self) -> impl Iterator<Item = (Entity, JointKind)> {
+    /// The slots of the joints of every driven mechanism, and whether a slider position
+    /// drive acts on it.
+    pub(super) fn joints(&self) -> impl Iterator<Item = (usize, bool)> {
         self.trees
             .iter()
-            .flat_map(|tree| &tree.joints)
-            .map(|joint| (joint.entity, joint.kind))
+            .flat_map(|tree| tree.joints.iter().map(|joint| (joint.slot, tree.sprung)))
+    }
+
+    /// Tell contact passes in which state they find the axes of sprung mechanisms.
+    fn publish(&self, axes: &mut [SprungAxis]) {
+        for joint in self.sprung().flat_map(|tree| &tree.joints) {
+            axes[joint.slot] = SprungAxis {
+                state: joint.axis.state(),
+                ..Default::default()
+            };
+        }
+    }
+
+    fn sprung(&self) -> impl Iterator<Item = &DrivenTree> {
+        self.trees.iter().filter(|tree| tree.sprung)
+    }
+
+    /// Count the impulses of the last contact pass on the drives and stops.
+    pub(super) fn absorb(&mut self, solver_bodies: &SolverBodies, axes: &mut [SprungAxis]) {
+        for tree in self.trees.iter_mut().filter(|tree| tree.sprung) {
+            tree.absorb(solver_bodies, axes);
+        }
+    }
+
+    /// Whether the mechanism of any of these joints is solved as a whole while velocities
+    /// are relaxed.
+    pub(super) fn relaxes(&self, joint: Entity) -> bool {
+        self.relaxed.binary_search(&joint).is_ok()
+    }
+
+    /// Solve again the sprung mechanisms in which the contact impulses of a pass moved a
+    /// drive off its law, past its limit, or a joint onto or off its stop. Returns whether
+    /// there were any.
+    pub(super) fn resettle(
+        &mut self,
+        solver_bodies: &mut SolverBodies,
+        axes: &mut [SprungAxis],
+        dt: f32,
+    ) -> bool {
+        let mut changed = false;
+        for tree in self.trees.iter_mut().filter(|tree| tree.sprung) {
+            tree.absorb(solver_bodies, axes);
+            if !tree.is_settled(dt) {
+                tree.settle(solver_bodies, dt);
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish(axes);
+        }
+        changed
     }
 }
 
@@ -802,6 +1053,7 @@ impl TreeJoint {
     fn new(joint: &MechanismJoint, parent: usize, child: Option<usize>, side: usize) -> Self {
         Self {
             entity: joint.entity,
+            slot: joint.slot,
             kind: joint.kind,
             parent,
             child,
@@ -815,31 +1067,43 @@ impl TreeJoint {
             axis: Axis::default(),
             row: AxisRow::default(),
             impulse: [0.0; 6],
+            velocity: 0.0,
+            report: [0.0; 6],
+            stop_report: 0.0,
         }
     }
 }
 
-/// Solve the driven mechanisms with or without a slider position drive for the
-/// velocities at the end of the substep.
-///
-/// Poses have not changed since the joints last prepared their velocity rows, so those
-/// gradients are current.
-fn solve_driven_trees<const SPRUNG: bool>(
-    mut driven: ResMut<DrivenTrees>,
-    mut solver_bodies: ResMut<SolverBodies>,
-    mut fixed: Query<&mut FixedJointSolverData>,
-    mut sliders: Query<(&PrismaticJoint, &mut PrismaticJointSolverData)>,
-    mut hinges: Query<(&RevoluteJoint, &mut RevoluteJointSolverData)>,
-    time: Res<Time>,
-) {
-    let dt = time.delta_secs();
-    for tree in driven.trees.iter_mut().filter(|tree| tree.sprung == SPRUNG) {
-        for body in &mut tree.bodies {
+type Sliders<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static PrismaticJoint,
+        &'static mut PrismaticJointSolverData,
+    ),
+>;
+type Hinges<'w, 's> = Query<'w, 's, (&'static RevoluteJoint, &'static mut RevoluteJointSolverData)>;
+
+impl DrivenTree {
+    /// Take over the masses, rows and drives of the substep.
+    ///
+    /// Poses have not changed since the joints last prepared their velocity rows, so
+    /// those gradients are current.
+    fn prepare(
+        &mut self,
+        solver_bodies: &SolverBodies,
+        fixed: &Query<&mut FixedJointSolverData>,
+        sliders: &Sliders,
+        hinges: &Hinges,
+        stage: Stage,
+        dt: f32,
+    ) {
+        for body in &mut self.bodies {
             body.mass = solver_bodies
                 .get_inertia(body.index)
                 .map_or([[0.0; 6]; 6], inverse_mass);
         }
-        for joint in &mut tree.joints {
+        for joint in &mut self.joints {
             let state = joint
                 .solver_bodies
                 .map(|body| solver_bodies.get(body).unwrap_or(&SolverBody::DUMMY));
@@ -863,7 +1127,7 @@ fn solve_driven_trees<const SPRUNG: bool>(
                         };
                         let mut gradients = data.velocity_cache.gradients;
                         gradients[2] = data.slide(state).0;
-                        joint.prepare(&gradients, axis);
+                        joint.prepare(&gradients, joint.at_stage(stage, axis));
                     }
                 }
                 JointKind::Revolute => {
@@ -874,65 +1138,134 @@ fn solve_driven_trees<const SPRUNG: bool>(
                             stops: hinge.stops(state, data),
                             ..Default::default()
                         };
+                        let axis = joint.at_stage(stage, axis);
                         joint.prepare(&data.velocity_cache.gradients, axis);
                     }
                 }
             }
-        }
-        loop {
-            tree.factor();
-            tree.factor_closing();
-            tree.solve(&solver_bodies);
-            if !tree.update_limits(&solver_bodies, dt) {
-                break;
+            if stage == Stage::Relax && joint.kind != JointKind::Fixed {
+                joint.velocity = joint.current_velocity(solver_bodies);
+                let mut axis = joint.axis;
+                axis.hold(joint.velocity);
+                joint.set_axis(axis);
             }
         }
-        for joint in &tree.joints {
-            let mut impulse = joint.impulse.map(|value| value as f32);
-            let mut stop = 0.0;
-            if joint.kind != JointKind::Fixed {
-                let axis = &mut impulse[joint.axis_index()];
-                if matches!(joint.axis.stop, StopState::Engaged { .. }) {
-                    stop = core::mem::take(axis);
-                }
-                *axis += joint.row.known as f32;
-            }
-            let velocity = joint.axis_velocity(&tree.bodies, &solver_bodies);
-            let drive = joint
-                .axis
-                .drive
-                .map(|drive| (drive, joint.axis.drive_impulse(velocity)));
+    }
+
+    /// Report the impulses of the substep to the joints and open their drives.
+    fn report(
+        &self,
+        fixed: &mut Query<&mut FixedJointSolverData>,
+        sliders: &mut Sliders,
+        hinges: &mut Hinges,
+        dt: f32,
+    ) {
+        for joint in &self.joints {
+            let drive = joint.axis.drive.map(|drive| (drive, joint.axis.driven));
             match joint.kind {
                 JointKind::Fixed => {
                     if let Ok(mut data) = fixed.get_mut(joint.entity) {
-                        data.record_velocity_impulse(impulse, dt);
+                        data.record_velocity_impulse(joint.report, dt);
                     }
                 }
                 JointKind::Prismatic => {
                     if let Ok((_, mut data)) = sliders.get_mut(joint.entity) {
-                        data.record_velocity_impulse(&joint.gradients, impulse, dt);
-                        data.record_stop_impulse(&joint.gradients[2], stop, dt);
+                        data.record_velocity_impulse(&joint.gradients, joint.report, dt);
+                        data.record_stop_impulse(&joint.gradients[2], joint.stop_report, dt);
                         data.drive.open(drive);
                     }
                 }
                 JointKind::Revolute => {
                     if let Ok((_, mut data)) = hinges.get_mut(joint.entity) {
-                        data.record_velocity_impulse(&joint.gradients, impulse, dt);
-                        data.record_stop_impulse(&joint.gradients[5], stop, dt);
+                        data.record_velocity_impulse(&joint.gradients, joint.report, dt);
+                        data.record_stop_impulse(&joint.gradients[5], joint.stop_report, dt);
                         data.drive.open(drive);
                         if joint.axis.rotor.is_some() {
-                            data.velocity_cache.turn_rotor(velocity);
+                            data.velocity_cache.turn_rotor(joint.velocity);
                         }
                     }
                 }
             }
         }
-        for body in &tree.bodies {
-            let [x, y, z, rx, ry, rz] = body.velocity_change().map(|value| value as f32);
-            if let Some(state) = solver_bodies.get_mut(body.index) {
-                state.linear_velocity += Vec3::new(x, y, z);
-                state.angular_velocity += Vec3::new(rx, ry, rz);
-            }
-        }
+    }
+}
+
+/// How a mechanism takes over its joints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    /// At the start of a substep, with drives and rotors that have not acted yet.
+    Drive,
+    /// At the poses that the substep reached. Drives resist changes from the velocities
+    /// they gave, and what they and the stops gave still counts.
+    Relax,
+}
+
+/// Solve the driven mechanisms without a slider position drive for the velocities at the
+/// end of the substep.
+fn solve_driven_trees(
+    mut driven: ResMut<DrivenTrees>,
+    mut solver_bodies: ResMut<SolverBodies>,
+    mut fixed: Query<&mut FixedJointSolverData>,
+    mut sliders: Sliders,
+    mut hinges: Hinges,
+    time: Res<Time>,
+) {
+    let dt = time.delta_secs();
+    for tree in driven.trees.iter_mut().filter(|tree| !tree.sprung) {
+        tree.prepare(&solver_bodies, &fixed, &sliders, &hinges, Stage::Drive, dt);
+        tree.settle(&mut solver_bodies, dt);
+        tree.report(&mut fixed, &mut sliders, &mut hinges, dt);
+    }
+}
+
+/// Solve the mechanisms with a slider position drive for the contact impulses that the
+/// warm start put on their bodies.
+fn solve_sprung_trees(
+    mut driven: ResMut<DrivenTrees>,
+    mut articulated: ResMut<ArticulatedContacts>,
+    mut solver_bodies: ResMut<SolverBodies>,
+    fixed: Query<&mut FixedJointSolverData>,
+    sliders: Sliders,
+    hinges: Hinges,
+    time: Res<Time>,
+) {
+    let dt = time.delta_secs();
+    for tree in driven.trees.iter_mut().filter(|tree| tree.sprung) {
+        tree.prepare(&solver_bodies, &fixed, &sliders, &hinges, Stage::Drive, dt);
+        tree.settle(&mut solver_bodies, dt);
+    }
+    driven.publish(articulated.sprung_axes());
+}
+
+/// Solve the sprung mechanisms at the poses that the substep reached. This takes the place
+/// of passes over their joints while velocities are relaxed.
+pub(super) fn relax_sprung_trees(
+    mut driven: ResMut<DrivenTrees>,
+    mut articulated: ResMut<ArticulatedContacts>,
+    mut solver_bodies: ResMut<SolverBodies>,
+    fixed: Query<&mut FixedJointSolverData>,
+    sliders: Sliders,
+    hinges: Hinges,
+    time: Res<Time>,
+) {
+    let dt = time.delta_secs();
+    driven.absorb(&solver_bodies, articulated.sprung_axes());
+    for tree in driven.trees.iter_mut().filter(|tree| tree.sprung) {
+        tree.prepare(&solver_bodies, &fixed, &sliders, &hinges, Stage::Relax, dt);
+        tree.settle(&mut solver_bodies, dt);
+    }
+    driven.publish(articulated.sprung_axes());
+    articulated.adopt_axes();
+}
+
+pub(super) fn report_sprung_trees(
+    driven: Res<DrivenTrees>,
+    mut fixed: Query<&mut FixedJointSolverData>,
+    mut sliders: Sliders,
+    mut hinges: Hinges,
+    time: Res<Time>,
+) {
+    for tree in driven.sprung() {
+        tree.report(&mut fixed, &mut sliders, &mut hinges, time.delta_secs());
     }
 }

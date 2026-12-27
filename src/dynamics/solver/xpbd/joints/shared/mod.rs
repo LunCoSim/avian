@@ -7,7 +7,9 @@ pub use point_constraint::PointConstraintShared;
 #[cfg(feature = "3d")]
 mod constraint_rows;
 #[cfg(feature = "3d")]
-pub(crate) use constraint_rows::{AxisDrive, DriveState, JointStops, VelocityRowCache};
+pub(crate) use constraint_rows::{
+    AxisDrive, DriveState, JointStops, VelocityRowCache, is_saturated, series_softness,
+};
 #[cfg(feature = "3d")]
 pub(super) use constraint_rows::{
     ConstraintRow, has_armature, is_position_drive, is_velocity_drive, prepare_velocity_axis,

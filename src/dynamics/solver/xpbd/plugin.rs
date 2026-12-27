@@ -28,7 +28,15 @@ impl Plugin for XpbdSolverPlugin {
             super::driven_trees::install(app);
             app.add_systems(
                 SubstepSchedule,
-                relax_joint_contact_velocities
+                (
+                    prepare_joint_velocities::<FixedJoint>,
+                    prepare_joint_velocities::<PrismaticJoint>,
+                    prepare_joint_velocities::<RevoluteJoint>,
+                    super::driven_trees::relax_sprung_trees,
+                    relax_joint_contact_velocities,
+                    super::driven_trees::report_sprung_trees,
+                )
+                    .chain()
                     .after(XpbdSolverSystems::VelocityProjection)
                     .before(SubstepSolverSystems::Damping)
                     .run_if(has_rigid_joint_velocity_constraints),
@@ -156,24 +164,54 @@ fn has_rigid_joint_velocity_constraints(
     })
 }
 
+/// Take the velocity rows of the joints of one type at the bodies' current poses.
 #[cfg(feature = "3d")]
+fn prepare_joint_velocities<
+    C: Component<Mutability = Mutable> + EntityConstraint<2> + XpbdConstraint<2>,
+>(
+    mut solver_bodies: ResMut<SolverBodies>,
+    body_indices: Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
+    mut joints: Query<(&mut C, &mut C::SolverData), (Without<RigidBody>, Without<JointDisabled>)>,
+    time: Res<Time>,
+) where
+    C::SolverData: Component<Mutability = Mutable>,
+{
+    let mut joints: Vec<_> = joints
+        .iter_mut()
+        .filter_map(|joint| bind_joint_bodies(joint, &body_indices))
+        .collect();
+    apply_xpbd_joint_pass::<C>(
+        &mut solver_bodies,
+        &mut joints,
+        time.delta_secs(),
+        JointSolverPhase::PrepareVelocities,
+    );
+}
+
+/// Relax joints and contacts together. The joints of a sprung mechanism are solved as a
+/// whole instead of in passes.
+#[cfg(feature = "3d")]
+#[allow(clippy::too_many_arguments)]
 fn relax_joint_contact_velocities(
     mut solver_bodies: ResMut<SolverBodies>,
     body_indices: Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
     mut fixed: Query<
-        (&mut FixedJoint, &mut FixedJointSolverData),
+        (Entity, &mut FixedJoint, &mut FixedJointSolverData),
         (Without<RigidBody>, Without<JointDisabled>),
     >,
     mut sliders: Query<
-        (&mut PrismaticJoint, &mut PrismaticJointSolverData),
+        (Entity, &mut PrismaticJoint, &mut PrismaticJointSolverData),
         (Without<RigidBody>, Without<JointDisabled>),
     >,
     mut hinges: Query<
-        (&mut RevoluteJoint, &mut RevoluteJointSolverData),
+        (Entity, &mut RevoluteJoint, &mut RevoluteJointSolverData),
         (Without<RigidBody>, Without<JointDisabled>),
     >,
     mut graph: ResMut<crate::dynamics::solver::constraint_graph::ConstraintGraph>,
-    mut articulated: ResMut<super::articulated::ArticulatedContacts>,
+    (mut articulated, mut driven): (
+        ResMut<super::articulated::ArticulatedContacts>,
+        ResMut<super::driven_trees::DrivenTrees>,
+    ),
     islands: Res<crate::dynamics::solver::islands::PhysicsIslands>,
     body_islands: Query<&crate::dynamics::solver::islands::BodyIslandNode>,
     config: Res<crate::dynamics::solver::SolverConfig>,
@@ -185,9 +223,9 @@ fn relax_joint_contact_velocities(
     let dt = time.delta_secs();
     let mut coupled_islands: smallvec::SmallVec<[_; 8]> = fixed
         .iter()
-        .map(|(joint, _)| joint.entities())
-        .chain(sliders.iter().map(|(joint, _)| joint.entities()))
-        .chain(hinges.iter().map(|(joint, _)| joint.entities()))
+        .map(|(_, joint, _)| joint.entities())
+        .chain(sliders.iter().map(|(_, joint, _)| joint.entities()))
+        .chain(hinges.iter().map(|(_, joint, _)| joint.entities()))
         .flatten()
         .filter_map(|body| body_islands.get(body).ok().map(|node| node.island_id()))
         .collect();
@@ -198,36 +236,21 @@ fn relax_joint_contact_velocities(
     let mut fixed: Vec<_> = fixed
         .iter_mut()
         .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
-        .filter_map(|joint| bind_joint_bodies(joint, &body_indices))
+        .filter(|(entity, ..)| !driven.relaxes(*entity))
+        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
         .collect();
     let mut sliders: Vec<_> = sliders
         .iter_mut()
         .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
-        .filter_map(|joint| bind_joint_bodies(joint, &body_indices))
+        .filter(|(entity, ..)| !driven.relaxes(*entity))
+        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
         .collect();
     let mut hinges: Vec<_> = hinges
         .iter_mut()
         .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
-        .filter_map(|joint| bind_joint_bodies(joint, &body_indices))
+        .filter(|(entity, ..)| !driven.relaxes(*entity))
+        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
         .collect();
-    apply_xpbd_joint_pass::<FixedJoint>(
-        &mut solver_bodies,
-        &mut fixed,
-        dt,
-        JointSolverPhase::PrepareVelocities,
-    );
-    apply_xpbd_joint_pass::<PrismaticJoint>(
-        &mut solver_bodies,
-        &mut sliders,
-        dt,
-        JointSolverPhase::PrepareVelocities,
-    );
-    apply_xpbd_joint_pass::<RevoluteJoint>(
-        &mut solver_bodies,
-        &mut hinges,
-        dt,
-        JointSolverPhase::PrepareVelocities,
-    );
     articulated.settle_drives(
         sliders
             .iter_mut()
@@ -262,15 +285,17 @@ fn relax_joint_contact_velocities(
                 .is_some_and(|node| coupled_islands.binary_search(&node.island_id()).is_ok())
         });
     diagnostics.relax_velocities += selection_started.elapsed();
+    let mut change = 0.0;
     for _ in 0..iterations.iterations.get() {
         let start = crate::utils::Instant::now();
-        articulated.relax(
+        change = articulated.relax(
             &mut solver_bodies,
             &mut contacts.articulated,
             &config,
             length_unit.0,
             dt,
         );
+        articulated.resettle(&mut driven, &mut solver_bodies, dt);
         articulated.settle_drives(
             sliders
                 .iter_mut()
@@ -298,6 +323,17 @@ fn relax_joint_contact_velocities(
             JointSolverPhase::ProjectVelocities,
         );
     }
+    let start = crate::utils::Instant::now();
+    articulated.settle_relaxed(
+        &mut driven,
+        &mut solver_bodies,
+        &mut contacts.articulated,
+        change,
+        &config,
+        length_unit.0,
+        dt,
+    );
+    diagnostics.relax_velocities += start.elapsed();
 }
 
 /// System sets for the XPBD constraint solver in the [`SubstepSchedule`].

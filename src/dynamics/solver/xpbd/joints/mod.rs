@@ -2,7 +2,9 @@
 
 mod shared;
 #[cfg(feature = "3d")]
-pub(crate) use shared::{AxisDrive, DriveState, JointStops, VelocityRowCache};
+pub(crate) use shared::{
+    AxisDrive, DriveState, JointStops, VelocityRowCache, is_saturated, series_softness,
+};
 pub use shared::{FixedAngleConstraintShared, PointConstraintShared};
 
 mod distance;

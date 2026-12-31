@@ -296,6 +296,8 @@
 #[cfg(feature = "3d")]
 mod articulated;
 #[cfg(feature = "3d")]
+mod crew;
+#[cfg(feature = "3d")]
 mod driven_trees;
 mod plugin;
 pub use plugin::{

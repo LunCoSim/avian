@@ -32,10 +32,17 @@
 //! From then on the response has the stops and drives in the states of that solve, and
 //! the mechanism and its contacts are solved in turn until both agree.
 //!
+//! Mechanisms and contacts that share a body form an assembly. Assemblies share none, so
+//! the threads of a [`Crew`] solve them at the same time, and each one moves exactly as it
+//! would alone. An open contact that carries no impulse is left out of a pass while its
+//! bodies are too slow to close it, and relaxation ends when a pass changes nothing but
+//! rounding.
+//!
 //! Slider drives towards a speed alone, hinge limits, compliant rows, and spherical and
 //! distance joints are not part of the response. Their existing passes still own them.
 
-use super::driven_trees::{DrivenTrees, MechanismJoint};
+use super::crew::Crew;
+use super::driven_trees::{DrivenTree, DrivenTrees, MechanismJoint};
 use super::joints::VelocityRowCache;
 use super::joints::*;
 use crate::{
@@ -48,7 +55,8 @@ use crate::{
             plugin::{solve_contacts, solve_restitution, warm_start},
             schedule::{SolverSystems, SubstepSolverSystems},
             solver_body::{
-                SolverBodies, SolverBody, SolverBodyFlags, SolverBodyIndex, SolverBodyInertia,
+                BodyStates, DisjointBodies, SolverBodies, SolverBody, SolverBodyFlags,
+                SolverBodyIndex, SolverBodyInertia,
             },
         },
     },
@@ -74,9 +82,16 @@ const SETTLE_PASSES: usize = 32;
 /// Velocity change, in metres per second, below which a pass has settled its contacts.
 const SETTLED_CONTACT: f32 = 1e-4;
 
+/// Relaxation of an assembly ends early when a pass changes no velocity by more than this,
+/// in length units per second. It is the resolution of a velocity of 10 units per second,
+/// so the passes left out would change little but the rounding.
+const RELAXED_CONTACT: f32 = 1e-6;
+
 /// Relative speed, in metres per second, below which a slider moving away from
 /// its stop is still resting on it. It covers the rounding of `f32` velocities.
 const STOP_REST_SPEED: f64 = 1e-4;
+
+const NONE: usize = usize::MAX;
 
 /// A linear and an angular world-space vector.
 type Spatial = [Vec3; 2];
@@ -145,7 +160,7 @@ impl JointKind {
 
 /// What a contact finds on the free axis of a joint in a sprung mechanism.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) enum AxisState {
+pub(crate) enum AxisState {
     /// The drive, if any, follows its law.
     #[default]
     Open,
@@ -153,6 +168,14 @@ pub(super) enum AxisState {
     Limited,
     /// The axis is held at its stop.
     Stopped,
+}
+
+/// The state that a mechanism's solve found an axis in, and the sign of the impulse that a
+/// stop or a drive at its limit gave.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HeldAxis {
+    pub(super) state: AxisState,
+    pub(super) sign: f64,
 }
 
 /// What a sprung mechanism's solve and contact passes tell each other about an axis.
@@ -178,6 +201,8 @@ struct JointRows {
     drive: Option<f64>,
     /// Softness of the free-axis row once its drive is at its limit.
     limited: Option<f64>,
+    /// The state in which the last step found the free axis.
+    axis: AxisState,
     /// Whether a slider position drive acts on the joint's mechanism.
     sprung: bool,
     /// Gradients as `[linear1, linear2, angular1, angular2]`.
@@ -241,7 +266,7 @@ struct MechanismSolve {
 
 impl Mechanism {
     /// Collect masses and stops. Responses are factored when first used.
-    fn prepare(&mut self, solver_bodies: &SolverBodies) {
+    fn prepare(&mut self, solver_bodies: &impl BodyStates) {
         self.mass = self
             .bodies
             .iter()
@@ -264,7 +289,9 @@ impl Mechanism {
             "a mechanism may reach at most {MAX_STOPS} joint stops in one step"
         );
         if self.sprung {
-            self.axes.resize(self.joints.len(), AxisState::Open);
+            // A mechanism at rest will be solved for the same states again.
+            self.axes.clear();
+            self.axes.extend(self.joints.iter().map(|joint| joint.axis));
         }
         self.pending.clear();
         self.pending.resize(self.contact_bodies, [Vec3::ZERO; 2]);
@@ -275,7 +302,7 @@ impl Mechanism {
     }
 
     /// Stops the slider is not moving away from, and those it closes on.
-    fn approach(&self, solver_bodies: &SolverBodies) -> (u32, u32) {
+    fn approach(&self, solver_bodies: &impl BodyStates) -> (u32, u32) {
         let (mut staying, mut closing) = (0, 0);
         for (bit, joint) in self
             .stops
@@ -308,7 +335,7 @@ impl Mechanism {
     /// from is free. Of the others, a stop takes part if the contact loads already
     /// carried in this substep press it, or if the slider closes on it and those
     /// loads do not pull it away.
-    fn choose_stops(&mut self, loads: &[Spatial], solver_bodies: &SolverBodies) -> u32 {
+    fn choose_stops(&mut self, loads: &[Spatial], solver_bodies: &impl BodyStates) -> u32 {
         let (staying, closing) = self.approach(solver_bodies);
         let solve = self.solve_index(staying);
         let solve = &self.solves[solve];
@@ -359,7 +386,7 @@ impl Mechanism {
     fn engage(
         &mut self,
         engaged: u32,
-        solver_bodies: &mut SolverBodies,
+        solver_bodies: &mut DisjointBodies,
         drive_impulses: &mut [f32],
         sprung_axes: &mut [SprungAxis],
     ) {
@@ -465,27 +492,32 @@ impl Mechanism {
             .response
             .resize(self.bodies.len() * contacts, SpatialMap::ZERO);
         solve.multipliers.resize(count * contacts, [Vec3::ZERO; 2]);
-        let mut solution = vec![0.0; count];
         for contact in 0..contacts {
             solve.response[contact * contacts + contact] = mass[contact];
-            for column in 0..6 {
-                let velocity = mass[contact].apply(unit_impulse(column));
-                for (value, pair) in solution.iter_mut().zip(&sides) {
-                    *value = -pair
-                        .iter()
-                        .flatten()
-                        .filter(|(body, ..)| *body == contact)
-                        .map(|(_, gradient, _)| dot(*gradient, velocity))
-                        .sum::<f64>();
+        }
+        // One column for each direction of the impulse on each contact body.
+        let columns = 6 * contacts;
+        if count == 0 || columns == 0 {
+            return solve;
+        }
+        let mut solution = vec![0.0; count * columns];
+        for (values, pair) in solution.chunks_exact_mut(columns).zip(&sides) {
+            for (body, gradient, _) in pair.iter().flatten().filter(|(b, ..)| *b < contacts) {
+                for column in 0..6 {
+                    let velocity = mass[*body].apply(unit_impulse(column));
+                    values[body * 6 + column] -= dot(*gradient, velocity);
                 }
-                substitute(&solve.factor, count, &mut solution);
-                for (row, (value, pair)) in solution.iter().zip(&sides).enumerate() {
-                    let value = *value as f32;
-                    solve.multipliers[row * contacts + contact][column / 3][column % 3] = value;
-                    for (body, _, response) in pair.iter().flatten() {
-                        solve.response[body * contacts + contact]
-                            .add_column(column, response.map(|part| part * value));
-                    }
+            }
+        }
+        substitute_columns(&solve.factor, count, columns, &mut solution);
+        for (row, (values, pair)) in solution.chunks_exact(columns).zip(&sides).enumerate() {
+            for (index, value) in values.iter().enumerate() {
+                let (contact, column) = (index / 6, index % 6);
+                let value = *value as f32;
+                solve.multipliers[row * contacts + contact][column / 3][column % 3] = value;
+                for (body, _, response) in pair.iter().flatten() {
+                    solve.response[body * contacts + contact]
+                        .add_column(column, response.map(|part| part * value));
                 }
             }
         }
@@ -494,7 +526,7 @@ impl Mechanism {
 
     /// Remove velocities that violate the hard joint rows. Drives are left alone,
     /// and so are stops: their own pass lets a slider close the remaining gap.
-    fn project(&mut self, solver_bodies: &mut SolverBodies, solution: &mut Vec<f64>) {
+    fn project(&mut self, solver_bodies: &mut DisjointBodies, solution: &mut Vec<f64>) {
         let free = self.solve_index(0);
         let solve = &self.solves[free];
         let hard = &solve.rows[..solve.hard_rows];
@@ -539,7 +571,7 @@ impl Mechanism {
     /// Pass the impulses of a contact pass on to the joints and remaining bodies.
     fn flush(
         &mut self,
-        solver_bodies: &mut SolverBodies,
+        solver_bodies: &mut DisjointBodies,
         drive_impulses: &mut [f32],
         sprung_axes: &mut [SprungAxis],
     ) {
@@ -587,8 +619,8 @@ impl Mechanism {
     }
 
     /// Response of body slot `body` to an impulse at contact body slot `contact`.
-    fn response(&self, body: usize, contact: usize) -> SpatialMap {
-        self.solves[self.current].response[body * self.contact_bodies + contact]
+    fn response(&self, body: usize, contact: usize) -> &SpatialMap {
+        &self.solves[self.current].response[body * self.contact_bodies + contact]
     }
 }
 
@@ -596,27 +628,39 @@ fn dot(a: Spatial, b: Spatial) -> f64 {
     f64::from(a[0].dot(b[0])) + f64::from(a[1].dot(b[1]))
 }
 
-/// Cholesky factorization of a positive semidefinite matrix. Redundant rows get a
-/// zero pivot and carry no impulse.
+/// Cholesky factorization of the lower half of a positive semidefinite matrix. Redundant
+/// rows get a zero pivot and carry no impulse.
 pub(super) fn factorize(matrix: &mut [f64], count: usize) {
-    for i in 0..count {
-        let (above, current) = matrix.split_at_mut(i * count);
-        let diagonal = current[i];
-        for j in 0..i {
-            let row = &above[j * count..j * count + j + 1];
-            let sum: f64 = row[..j].iter().zip(&current[..j]).map(|(a, b)| a * b).sum();
-            current[j] = if row[j] > 0.0 {
-                (current[j] - sum) / row[j]
-            } else {
-                0.0
-            };
+    // Row `k` holds column `k` of the factor, so that a column is worked out for all rows
+    // at once.
+    let mut columns = vec![0.0; count * count];
+    let mut sums = vec![0.0; count];
+    for j in 0..count {
+        let (done, current) = columns.split_at_mut(j * count);
+        let sums = &mut sums[j..];
+        sums.fill(0.0);
+        for column in done.chunks_exact(count) {
+            let factor = column[j];
+            if factor != 0.0 {
+                for (sum, value) in sums.iter_mut().zip(&column[j..]) {
+                    *sum += factor * value;
+                }
+            }
         }
-        let pivot = diagonal - current[..i].iter().map(|x| x * x).sum::<f64>();
-        current[i] = if pivot > REDUNDANT_PIVOT * diagonal {
-            pivot.sqrt()
-        } else {
-            0.0
-        };
+        let diagonal = matrix[j * count + j];
+        let pivot = diagonal - sums[0];
+        if pivot > REDUNDANT_PIVOT * diagonal {
+            let pivot = pivot.sqrt();
+            current[j] = pivot;
+            for (offset, sum) in sums.iter().enumerate().skip(1) {
+                current[j + offset] = (matrix[(j + offset) * count + j] - sum) / pivot;
+            }
+        }
+    }
+    for i in 0..count {
+        for j in 0..=i {
+            matrix[i * count + j] = columns[j * count + i];
+        }
     }
 }
 
@@ -641,6 +685,50 @@ pub(super) fn substitute(factor: &[f64], stride: usize, value: &mut [f64]) {
     }
 }
 
+/// [`substitute`] for `columns` right-hand sides, stored side by side in each row.
+fn substitute_columns(factor: &[f64], count: usize, columns: usize, values: &mut [f64]) {
+    let mut sums = vec![0.0; columns];
+    for i in 0..count {
+        let (solved, current) = values.split_at_mut(i * columns);
+        let row = &factor[i * count..i * count + i + 1];
+        let current = &mut current[..columns];
+        if row[i] <= 0.0 {
+            current.fill(0.0);
+            continue;
+        }
+        sums.fill(0.0);
+        for (factor, solved) in row.iter().zip(solved.chunks_exact(columns)) {
+            if *factor != 0.0 {
+                for (sum, value) in sums.iter_mut().zip(solved) {
+                    *sum += factor * value;
+                }
+            }
+        }
+        for (value, sum) in current.iter_mut().zip(&sums) {
+            *value = (*value - sum) / row[i];
+        }
+    }
+    for i in (0..count).rev() {
+        let (above, current) = values.split_at_mut(i * columns);
+        let row = &factor[i * count..i * count + i + 1];
+        let current = &mut current[..columns];
+        if row[i] <= 0.0 {
+            current.fill(0.0);
+            continue;
+        }
+        for value in current.iter_mut() {
+            *value /= row[i];
+        }
+        for (factor, values) in row.iter().zip(above.chunks_exact_mut(columns)) {
+            if *factor != 0.0 {
+                for (value, solved) in values.iter_mut().zip(&*current) {
+                    *value -= factor * solved;
+                }
+            }
+        }
+    }
+}
+
 /// How the two bodies of one articulated contact constraint respond to it.
 #[derive(Clone, Debug)]
 struct ContactResponse {
@@ -650,7 +738,58 @@ struct ContactResponse {
     free: [SpatialMap; 2],
     /// The solve of each side's mechanism that the row masses were prepared with.
     prepared: [Option<usize>; 2],
+    /// How far the contact is from acting, at the poses of the current stage.
+    clearance: Option<Clearance>,
 }
+
+/// What it takes to close a contact that carries no impulse.
+#[derive(Clone, Copy, Debug)]
+struct Clearance {
+    /// Speed that would close the smallest gap within the substep. Negative in contact.
+    speed: f32,
+    /// Largest distance of an anchor from each body's center of mass.
+    reach: [f32; 2],
+}
+
+impl Clearance {
+    fn new(constraint: &ContactConstraint, bodies: [&SolverBody; 2], dt: f32) -> Self {
+        let mut clearance = Self {
+            speed: f32::INFINITY,
+            reach: [0.0; 2],
+        };
+        for point in &constraint.points {
+            let separation = constraint.separation(point, bodies[0], bodies[1]);
+            clearance.speed = clearance.speed.min(separation / dt);
+            for (reach, anchor) in clearance
+                .reach
+                .iter_mut()
+                .zip([point.anchor1, point.anchor2])
+            {
+                *reach = reach.max(anchor.length());
+            }
+        }
+        clearance
+    }
+
+    /// Whether no point of the contact can close within the substep at the bodies' current
+    /// velocities. A solve would then find that the contact needs no impulse.
+    fn holds(&self, bodies: [&SolverBody; 2]) -> bool {
+        let fastest: f32 = bodies
+            .iter()
+            .zip(self.reach)
+            .map(|(body, reach)| {
+                body.linear_velocity.length() + reach * body.angular_velocity.length()
+            })
+            .sum();
+        // The margin covers the rounding of both sides.
+        fastest * 1.001 < self.speed
+    }
+}
+
+/// Velocity of each side of a contact for an impulse on each side, at `[side][source]`.
+/// The maps stay where they are: a contact is visited many times per step, and each map
+/// is larger than all else that a visit reads. `None` is no response.
+type ResponseMaps<'a> = [[Option<&'a SpatialMap>; 2]; 2];
 
 /// Equal and opposite impulses at the two contact anchors.
 #[inline(always)]
@@ -666,14 +805,14 @@ impl ContactResponse {
     }
 
     /// Velocity of side `i` for an impulse on side `j`.
-    fn response(&self, mechanisms: &[Mechanism]) -> [[SpatialMap; 2]; 2] {
+    fn response<'a>(&'a self, mechanisms: &'a [Mechanism]) -> ResponseMaps<'a> {
         core::array::from_fn(|side| {
             core::array::from_fn(|source| match (self.slots[side], self.slots[source]) {
                 (Some((mechanism, slot)), Some((other, from))) if mechanism == other => {
-                    mechanisms[mechanism].response(slot, from)
+                    Some(mechanisms[mechanism].response(slot, from))
                 }
-                (None, None) if side == source => self.free[side],
-                _ => SpatialMap::ZERO,
+                (None, None) if side == source => Some(&self.free[side]),
+                _ => None,
             })
         })
     }
@@ -681,8 +820,8 @@ impl ContactResponse {
     /// Use the response of the mechanism as the mass each contact row sees.
     ///
     /// A row that the joints lock cannot be changed by any impulse, so it carries none.
-    fn prepare_masses(&self, constraint: &mut ContactConstraint, response: &[[SpatialMap; 2]; 2]) {
-        let free = self.free;
+    fn prepare_masses(&self, constraint: &mut ContactConstraint, response: &ResponseMaps) {
+        let free = &self.free;
         let normal = constraint.normal;
         let tangents = constraint.tangent_directions();
         for point in &mut constraint.points {
@@ -690,9 +829,15 @@ impl ContactResponse {
             let mobility = |along: Vec3, impulse: Vec3| {
                 let p = contact_impulse(impulse, r1, r2);
                 let velocity = |side: usize, anchor: Vec3| {
-                    let a = response[side][0].apply(p[0]);
-                    let b = response[side][1].apply(p[1]);
-                    a[0] + b[0] + (a[1] + b[1]).cross(anchor)
+                    let mut velocity = [Vec3::ZERO; 2];
+                    for (map, p) in response[side].iter().zip(p) {
+                        if let Some(map) = map {
+                            let part = map.apply(p);
+                            velocity[0] += part[0];
+                            velocity[1] += part[1];
+                        }
+                    }
+                    velocity[0] + velocity[1].cross(anchor)
                 };
                 along.dot(velocity(1, r2) - velocity(0, r1))
             };
@@ -733,99 +878,323 @@ enum ContactPass {
     Restitution { threshold: f32, iterations: usize },
 }
 
-/// The mechanisms in contact and the response of each articulated contact.
-///
-/// The constraints themselves are generated into
-/// [`GraphColor::articulated_constraints`](crate::dynamics::solver::constraint_graph::GraphColor)
-/// and stay there. `contacts` follows their order.
-#[derive(Resource, Default)]
-pub(crate) struct ArticulatedContacts {
+/// The mechanisms and contacts that act on each other within a step. Nothing in one
+/// assembly touches a body of another, so assemblies are solved on several threads, and
+/// each one moves exactly as it would alone.
+#[derive(Default)]
+struct Assembly {
     mechanisms: Vec<Mechanism>,
+    /// The contacts in the order in which they are solved, by collider pair and manifold.
+    /// Rows of one mechanism interact, so the order must not depend on when each contact
+    /// entered the graph.
     contacts: Vec<ContactResponse>,
-    /// Solve order by collider pair and manifold. Rows of one mechanism interact, so
-    /// the order must not depend on when each contact entered the graph.
-    order: Vec<usize>,
-    /// Joint rows of every mechanism, collected before contacts are generated.
-    joints: Vec<JointRows>,
+    /// The place of each contact's constraint among the articulated constraints.
+    constraints: Vec<usize>,
+    /// The mechanisms with a slider position drive.
+    trees: Vec<DrivenTree>,
     /// Impulse of each joint's drive that its solver data has not counted yet.
     drive_impulses: Vec<f32>,
     /// The free axis of each joint, for the solve of sprung mechanisms.
     sprung_axes: Vec<SprungAxis>,
-    /// Mechanism root of each solver body.
-    parents: Vec<u32>,
     solution: Vec<f64>,
     /// Contact impulse on each contact body of each mechanism, for choosing stops.
     loads: Vec<Vec<Spatial>>,
+    /// Whether joint and contact passes outside the assembly also move its bodies.
+    shared: bool,
+    /// The largest velocity change of the last contact pass.
+    change: Change,
+}
+
+/// The largest velocity change that a contact pass gave a contact's bodies.
+#[derive(Clone, Copy, Debug, Default)]
+struct Change {
+    /// Over the contacts of sprung mechanisms.
+    sprung: f32,
+    /// Over all other contacts.
+    other: f32,
+}
+
+/// The assemblies of this step.
+///
+/// The constraints themselves are generated into
+/// [`GraphColor::articulated_constraints`](crate::dynamics::solver::constraint_graph::GraphColor)
+/// and stay there.
+#[derive(Resource, Default)]
+pub struct ArticulatedContacts {
+    assemblies: Vec<Assembly>,
+    /// The assembly of each solver body, or [`NONE`].
+    assembly_of: Vec<usize>,
+    /// Joint rows of every mechanism, collected before contacts are generated.
+    joints: Vec<JointRows>,
+    /// The assembly of each joint and its slot there.
+    places: Vec<Option<(usize, usize)>>,
+    /// Mechanism root of each solver body.
+    parents: Vec<u32>,
+    /// Every joint that velocities are relaxed for, with its bodies.
+    relaxed: Vec<(Entity, [SolverBodyIndex; 2])>,
+    /// The threads that solve the assemblies.
+    crew: Crew,
+}
+
+/// An assembly with its constraints, for as long as those are borrowed.
+struct BoundAssembly<'a> {
+    assembly: &'a mut Assembly,
+    constraints: Vec<&'a mut ContactConstraint>,
+}
+
+/// Every assembly with its constraints.
+pub(crate) struct BoundAssemblies<'a> {
+    bound: Vec<BoundAssembly<'a>>,
+    places: &'a [Option<(usize, usize)>],
+    pub(super) crew: &'a mut Crew,
+}
+
+/// The number of contacts that is worth handing to another thread.
+const PARALLEL_CONTACTS: usize = 8;
+
+impl Assembly {
+    /// Whether its solve is worth handing to another thread.
+    fn is_large(&self) -> bool {
+        self.contacts.len() >= PARALLEL_CONTACTS || !self.trees.is_empty()
+    }
+}
+
+/// Work on each assembly. Large ones are spread over threads.
+fn for_each_assembly<'a, 'b: 'a>(
+    crew: &mut Crew,
+    bound: impl Iterator<Item = &'a mut BoundAssembly<'b>>,
+    work: impl Fn(&mut Assembly, &mut [&mut ContactConstraint]) + Sync,
+) {
+    let work = |bound: &mut BoundAssembly| work(bound.assembly, &mut bound.constraints);
+    let (mut large, small): (Vec<_>, Vec<_>) = bound.partition(|bound| bound.assembly.is_large());
+    crew.for_each(&mut large, |bound| work(bound));
+    small.into_iter().for_each(work);
+}
+
+/// Solve each assembly with its own bodies.
+fn solve_each<'a, 'b: 'a>(
+    crew: &mut Crew,
+    bound: impl Iterator<Item = &'a mut BoundAssembly<'b>>,
+    solver_bodies: &mut SolverBodies,
+    solve: impl Fn(&mut Assembly, &mut [&mut ContactConstraint], &mut DisjointBodies) + Sync,
+) {
+    let access = solver_bodies.access();
+    for_each_assembly(crew, bound, |assembly, constraints| {
+        // SAFETY: The bodies are borrowed exclusively, and no two assemblies share a body.
+        let mut bodies = unsafe { DisjointBodies::new(&access) };
+        solve(assembly, constraints, &mut bodies);
+    });
 }
 
 impl ArticulatedContacts {
-    pub(super) fn sprung_axes(&mut self) -> &mut [SprungAxis] {
-        &mut self.sprung_axes
+    /// The assembly of a solver body, if it is in one.
+    pub(super) fn assembly_of(&self, body: SolverBodyIndex) -> Option<usize> {
+        let assembly = self.assembly_of.get(body.0 as usize).copied();
+        assembly.filter(|assembly| *assembly != NONE)
     }
 
+    pub(super) fn crew(&mut self) -> &mut Crew {
+        &mut self.crew
+    }
+
+    /// Give each assembly its constraints, from all articulated ones in color order.
+    pub(crate) fn bind<'a>(
+        &'a mut self,
+        constraints: impl IntoIterator<Item = &'a mut ContactConstraint>,
+    ) -> BoundAssemblies<'a> {
+        let mut constraints: Vec<_> = constraints.into_iter().map(Some).collect();
+        let bound = self
+            .assemblies
+            .iter_mut()
+            .map(|assembly| BoundAssembly {
+                constraints: assembly
+                    .constraints
+                    .iter()
+                    .filter_map(|index| constraints[*index].take())
+                    .collect(),
+                assembly,
+            })
+            .collect();
+        BoundAssemblies {
+            bound,
+            places: &self.places,
+            crew: &mut self.crew,
+        }
+    }
+
+    /// Solve the sprung mechanisms of every assembly for the impulses of the warm start.
+    pub(super) fn solve_trees(
+        &mut self,
+        solver_bodies: &mut SolverBodies,
+        solve: impl Fn(&mut DrivenTree, &mut DisjointBodies) + Sync,
+    ) {
+        let sprung = self.assemblies.iter_mut().filter(|a| !a.trees.is_empty());
+        let mut sprung: Vec<_> = sprung
+            .map(|assembly| BoundAssembly {
+                assembly,
+                constraints: Vec::new(),
+            })
+            .collect();
+        solve_each(
+            &mut self.crew,
+            sprung.iter_mut(),
+            solver_bodies,
+            |assembly, _, bodies| {
+                for tree in &mut assembly.trees {
+                    solve(tree, bodies);
+                }
+                assembly.publish_axes();
+            },
+        );
+    }
+
+    /// Solve the sprung mechanisms of every assembly at the poses that the substep reached.
+    /// An assembly that nothing else moves is then relaxed to the end, with `passes` passes
+    /// over its contacts.
+    pub(super) fn relax_trees<'a>(
+        &'a mut self,
+        solver_bodies: &mut SolverBodies,
+        constraints: impl IntoIterator<Item = &'a mut ContactConstraint>,
+        passes: usize,
+        dt: f32,
+        overlap_speed: f32,
+        solve: impl Fn(&mut DrivenTree, &mut DisjointBodies) + Sync,
+    ) {
+        let pass = ContactPass::Relaxed { dt, overlap_speed };
+        let BoundAssemblies { bound, crew, .. } = &mut self.bind(constraints);
+        solve_each(
+            crew,
+            bound
+                .iter_mut()
+                .filter(|bound| !bound.assembly.trees.is_empty()),
+            solver_bodies,
+            |assembly, constraints, bodies| {
+                for tree in &mut assembly.trees {
+                    tree.absorb(bodies, &mut assembly.sprung_axes);
+                    solve(tree, bodies);
+                }
+                assembly.publish_axes();
+                if assembly.shared {
+                    return;
+                }
+                assembly.begin_stage();
+                for _ in 0..passes {
+                    assembly.change = assembly.run(bodies, constraints, pass);
+                    let resettled = assembly.resettle(bodies, dt);
+                    let change = assembly.change.sprung.max(assembly.change.other);
+                    if !resettled && change <= RELAXED_CONTACT {
+                        break;
+                    }
+                }
+                assembly.settle_sprung(bodies, constraints, pass, dt);
+            },
+        );
+    }
+
+    pub(super) fn sprung_trees(&self) -> impl Iterator<Item = &DrivenTree> {
+        self.assemblies.iter().flat_map(|assembly| &assembly.trees)
+    }
+}
+
+impl BoundAssemblies<'_> {
     /// Count drive impulses applied by contact passes against the drives' budgets.
     pub(crate) fn settle_drives<'a>(
         &mut self,
         accounts: impl Iterator<Item = (&'a mut VelocityRowCache, Option<usize>)>,
     ) {
         for (cache, slot) in accounts {
-            if let Some(impulse) = slot.and_then(|slot| self.drive_impulses.get_mut(slot)) {
+            if let Some((assembly, slot)) = slot.and_then(|slot| *self.places.get(slot)?) {
+                let impulse = &mut self.bound[assembly].assembly.drive_impulses[slot];
                 cache.add_axis_impulse(core::mem::take(impulse));
             }
         }
     }
 
-    pub(crate) fn relax(
+    /// Relax once the assemblies that other passes move too.
+    pub(crate) fn relax_shared(
         &mut self,
         solver_bodies: &mut SolverBodies,
-        constraints: &mut [&mut ContactConstraint],
-        config: &SolverConfig,
-        length_unit: f32,
         dt: f32,
-    ) -> f32 {
-        let overlap_speed = config.max_overlap_solve_speed * length_unit;
-        self.run(
-            solver_bodies,
-            constraints,
-            ContactPass::Relaxed { dt, overlap_speed },
-        )
-    }
-
-    /// Solve sprung mechanisms and their contacts for the velocities that
-    /// [`Self::relax`] left them, whose last pass changed them by `change`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn settle_relaxed(
-        &mut self,
-        driven: &mut DrivenTrees,
-        solver_bodies: &mut SolverBodies,
-        constraints: &mut [&mut ContactConstraint],
-        change: f32,
-        config: &SolverConfig,
-        length_unit: f32,
-        dt: f32,
+        overlap_speed: f32,
     ) {
-        let overlap_speed = config.max_overlap_solve_speed * length_unit;
         let pass = ContactPass::Relaxed { dt, overlap_speed };
-        self.settle_sprung(driven, solver_bodies, constraints, pass, change, dt);
+        solve_each(
+            self.crew,
+            self.bound.iter_mut().filter(|bound| bound.assembly.shared),
+            solver_bodies,
+            |assembly, constraints, bodies| {
+                assembly.begin_stage();
+                assembly.change = assembly.run(bodies, constraints, pass);
+                assembly.resettle(bodies, dt);
+            },
+        );
     }
 
-    /// Solve the sprung mechanisms whose axis states the last contact pass ended. Returns
-    /// whether there were any.
-    pub(super) fn resettle(
+    /// Solve sprung mechanisms and their contacts for the velocities that the passes of
+    /// [`Self::relax_shared`] and the other passes left them.
+    pub(crate) fn settle_shared(
         &mut self,
-        driven: &mut DrivenTrees,
         solver_bodies: &mut SolverBodies,
         dt: f32,
-    ) -> bool {
-        let changed = driven.resettle(solver_bodies, &mut self.sprung_axes, dt);
+        overlap_speed: f32,
+    ) {
+        let pass = ContactPass::Relaxed { dt, overlap_speed };
+        solve_each(
+            self.crew,
+            self.bound.iter_mut().filter(|bound| bound.assembly.shared),
+            solver_bodies,
+            |assembly, constraints, bodies| {
+                assembly.begin_stage();
+                assembly.settle_sprung(bodies, constraints, pass, dt);
+            },
+        );
+    }
+
+    /// Make one pass over the contacts of every assembly.
+    fn run(&mut self, solver_bodies: &mut SolverBodies, pass: ContactPass) {
+        solve_each(
+            self.crew,
+            self.bound.iter_mut(),
+            solver_bodies,
+            |assembly, constraints, bodies| {
+                assembly.begin_stage();
+                assembly.run(bodies, constraints, pass);
+            },
+        );
+    }
+}
+
+impl Assembly {
+    /// Poses may have changed since the last pass.
+    fn begin_stage(&mut self) {
+        for contact in &mut self.contacts {
+            contact.clearance = None;
+        }
+    }
+
+    /// Solve again the sprung mechanisms in which the contact impulses of a pass moved a
+    /// drive off its law or a joint past its stop, or pulled on a stop. Returns whether
+    /// there were any.
+    fn resettle(&mut self, solver_bodies: &mut DisjointBodies, dt: f32) -> bool {
+        let mut changed = false;
+        for tree in &mut self.trees {
+            tree.absorb(solver_bodies, &mut self.sprung_axes);
+            if !tree.is_settled(dt) {
+                tree.settle(solver_bodies, dt);
+                changed = true;
+            }
+        }
         if changed {
-            self.adopt_axes();
+            self.publish_axes();
         }
         changed
     }
 
     /// Switch contact passes to the axis states that sprung mechanisms were solved for.
-    pub(super) fn adopt_axes(&mut self) {
+    fn publish_axes(&mut self) {
+        for tree in &self.trees {
+            tree.publish(&mut self.sprung_axes);
+        }
         for mechanism in self.mechanisms.iter_mut().filter(|m| m.sprung) {
             mechanism.adopt(&self.sprung_axes);
         }
@@ -837,24 +1206,24 @@ impl ArticulatedContacts {
     /// once. An impact ends those states and loads all legs of a mechanism together.
     fn settle_sprung(
         &mut self,
-        driven: &mut DrivenTrees,
-        solver_bodies: &mut SolverBodies,
+        solver_bodies: &mut DisjointBodies,
         constraints: &mut [&mut ContactConstraint],
         pass: ContactPass,
-        mut change: f32,
         dt: f32,
     ) {
         for _ in 0..SETTLE_PASSES {
-            let resettled = self.resettle(driven, solver_bodies, dt);
-            if !resettled && change <= SETTLED_CONTACT {
+            let resettled = self.resettle(solver_bodies, dt);
+            if !resettled && self.change.sprung <= SETTLED_CONTACT {
                 return;
             }
-            change = self.visit(solver_bodies, constraints, pass, true);
-            if change <= SETTLED_CONTACT {
+            self.change = self.visit(solver_bodies, constraints, pass, true);
+            if self.change.sprung <= SETTLED_CONTACT {
                 break;
             }
         }
-        driven.absorb(solver_bodies, &mut self.sprung_axes);
+        for tree in &mut self.trees {
+            tree.absorb(solver_bodies, &mut self.sprung_axes);
+        }
     }
 
     /// Choose each mechanism's engaged stops for one pass, from the velocities and
@@ -862,7 +1231,7 @@ impl ArticulatedContacts {
     /// in which the pass visits the contacts.
     fn engage_stops(
         &mut self,
-        solver_bodies: &mut SolverBodies,
+        solver_bodies: &mut DisjointBodies,
         constraints: &[&mut ContactConstraint],
     ) {
         if self
@@ -921,29 +1290,43 @@ impl ArticulatedContacts {
 
     fn run(
         &mut self,
-        solver_bodies: &mut SolverBodies,
+        solver_bodies: &mut DisjointBodies,
         constraints: &mut [&mut ContactConstraint],
         pass: ContactPass,
-    ) -> f32 {
+    ) -> Change {
         debug_assert_eq!(self.contacts.len(), constraints.len());
         if constraints.is_empty() {
-            return 0.0;
+            return Change::default();
         }
         self.engage_stops(solver_bodies, constraints);
         self.visit(solver_bodies, constraints, pass, false)
     }
 
-    /// Visit the contacts once, or only those of sprung mechanisms. Returns the largest
-    /// velocity change that a contact of a sprung mechanism gave its bodies.
+    /// Visit the contacts once, or only those of sprung mechanisms.
     fn visit(
         &mut self,
-        solver_bodies: &mut SolverBodies,
+        solver_bodies: &mut DisjointBodies,
         constraints: &mut [&mut ContactConstraint],
         pass: ContactPass,
         only_sprung: bool,
-    ) -> f32 {
-        let mut change = 0.0f32;
-        for index in self.order.iter().copied() {
+    ) -> Change {
+        let mut change = Change::default();
+        for (index, constraint) in constraints.iter_mut().enumerate() {
+            if !constraint.is_loaded() {
+                match pass {
+                    ContactPass::WarmStart { .. } | ContactPass::Restitution { .. } => continue,
+                    ContactPass::Biased { dt, .. } | ContactPass::Relaxed { dt, .. } => {
+                        let bodies = [constraint.body_index1, constraint.body_index2]
+                            .map(|body| solver_bodies.get(body).unwrap_or(&SolverBody::DUMMY));
+                        let clearance = self.contacts[index]
+                            .clearance
+                            .get_or_insert_with(|| Clearance::new(constraint, bodies, dt));
+                        if clearance.holds(bodies) {
+                            continue;
+                        }
+                    }
+                }
+            }
             let slots = self.contacts[index].slots;
             let sprung = slots
                 .iter()
@@ -952,15 +1335,15 @@ impl ArticulatedContacts {
             if only_sprung && !sprung {
                 continue;
             }
-            let constraint = &mut *constraints[index];
-            let contact = &mut self.contacts[index];
-            let mut response = contact.response(&self.mechanisms);
-            let solves = contact.solves(&self.mechanisms);
-            if contact.prepared != solves {
-                contact.prepare_masses(constraint, &response);
-                contact.prepared = solves;
+            let constraint = &mut **constraint;
+            let solves = self.contacts[index].solves(&self.mechanisms);
+            if self.contacts[index].prepared != solves {
+                let contact = &self.contacts[index];
+                contact.prepare_masses(constraint, &contact.response(&self.mechanisms));
+                self.contacts[index].prepared = solves;
             }
             let contact = &self.contacts[index];
+            let mut response = contact.response(&self.mechanisms);
             // The drives' solve that follows the warm start passes these impulses on.
             let alone = contact.slots.map(|slot| {
                 matches!(pass, ContactPass::WarmStart { .. })
@@ -968,8 +1351,8 @@ impl ArticulatedContacts {
             });
             for (side, alone) in alone.into_iter().enumerate() {
                 if alone {
-                    response[side] = [SpatialMap::ZERO; 2];
-                    response[side][side] = contact.free[side];
+                    response[side] = [None; 2];
+                    response[side][side] = Some(&contact.free[side]);
                 }
             }
             let mut total = [[Vec3::ZERO; 2]; 2];
@@ -980,10 +1363,13 @@ impl ArticulatedContacts {
                            r1: Vec3,
                            r2: Vec3| {
                 let p = contact_impulse(impulse, r1, r2);
-                add_velocity(body1, response[0][0].apply(p[0]));
-                add_velocity(body1, response[0][1].apply(p[1]));
-                add_velocity(body2, response[1][0].apply(p[0]));
-                add_velocity(body2, response[1][1].apply(p[1]));
+                for (body, maps) in [body1, body2].into_iter().zip(response) {
+                    for (map, p) in maps.iter().zip(p) {
+                        if let Some(map) = map {
+                            add_velocity(body, map.apply(p));
+                        }
+                    }
+                }
                 for (total, p) in total.iter_mut().zip(p) {
                     total[0] += p[0];
                     total[1] += p[1];
@@ -993,11 +1379,9 @@ impl ArticulatedContacts {
             {
                 let mut dummy1 = SolverBody::DUMMY;
                 let mut dummy2 = SolverBody::DUMMY;
-                let access = solver_bodies.access();
-                // SAFETY: A contact joins two distinct bodies, and contacts are solved serially.
-                let (b1, b2) = unsafe { access.get_pair_unchecked_mut(indices[0], indices[1]) };
-                let body1 = b1.map_or(&mut dummy1, |(body, _)| body);
-                let body2 = b2.map_or(&mut dummy2, |(body, _)| body);
+                let [b1, b2] = solver_bodies.get_pair_mut(indices[0], indices[1]);
+                let body1 = b1.unwrap_or(&mut dummy1);
+                let body2 = b2.unwrap_or(&mut dummy2);
                 match pass {
                     ContactPass::WarmStart { coefficient } => {
                         constraint.warm_start_with(body1, body2, coefficient, respond);
@@ -1031,16 +1415,21 @@ impl ArticulatedContacts {
                 continue;
             }
             // The two touched bodies already moved. Move the other contact bodies.
-            if sprung {
-                for (side, [linear, angular]) in total.into_iter().enumerate() {
-                    if contact.slots[side].is_some() {
-                        let [v, w] = response[side][side].apply([linear, angular]);
-                        let arm = constraint
-                            .points
-                            .first()
-                            .map_or(0.0, |point| [point.anchor1, point.anchor2][side].length());
-                        change = change.max(v.length() + arm * w.length());
-                    }
+            let largest = if sprung {
+                &mut change.sprung
+            } else {
+                &mut change.other
+            };
+            for (side, [linear, angular]) in total.into_iter().enumerate() {
+                if let Some(map) =
+                    response[side][side].filter(|_| !sprung || contact.slots[side].is_some())
+                {
+                    let [v, w] = map.apply([linear, angular]);
+                    let arm = constraint
+                        .points
+                        .first()
+                        .map_or(0.0, |point| [point.anchor1, point.anchor2][side].length());
+                    *largest = largest.max(v.length() + arm * w.length());
                 }
             }
             for (side, impulse) in total.into_iter().enumerate() {
@@ -1110,7 +1499,7 @@ type JointQuery<'w, 's, J, D> = Query<
     (Without<RigidBody>, Without<JointDisabled>),
 >;
 
-fn is_movable(solver_bodies: &SolverBodies, index: SolverBodyIndex) -> bool {
+fn is_movable(solver_bodies: &impl BodyStates, index: SolverBodyIndex) -> bool {
     solver_bodies
         .get(index)
         .is_some_and(|body| body.flags.is_dynamic())
@@ -1129,6 +1518,7 @@ fn collect_rows<J>(
     step: f32,
     cache: impl Fn(&mut J::SolverData) -> &mut VelocityRowCache,
     output: &mut Vec<JointRows>,
+    relaxed: &mut Vec<(Entity, [SolverBodyIndex; 2])>,
 ) where
     J: Component<Mutability = bevy::ecs::component::Mutable>
         + EntityConstraint<2>
@@ -1144,6 +1534,7 @@ fn collect_rows<J>(
         if bodies[0] == bodies[1] {
             continue;
         }
+        relaxed.push((entity, bodies));
         let movable = bodies.map(|index| is_movable(solver_bodies, index));
         let state = bodies.map(|index| solver_bodies.get(index).unwrap_or(&SolverBody::DUMMY));
         let inertia = bodies.map(|index| {
@@ -1178,6 +1569,7 @@ fn collect_rows<J>(
                 slot: output.len(),
                 drive,
                 limited: None,
+                axis: AxisState::default(),
                 sprung: false,
                 gradients,
                 stop,
@@ -1237,12 +1629,12 @@ fn prepare_mechanisms(
 ) {
     let ArticulatedContacts {
         joints,
-        drive_impulses,
-        sprung_axes,
         parents,
+        relaxed,
         ..
     } = &mut *articulated;
     joints.clear();
+    relaxed.clear();
     let substep = time.delta_secs() / substeps.0 as f32;
     for (_, slider, mut data) in sliders.iter_mut() {
         data.drive.assign(slider.has_position_drive());
@@ -1259,6 +1651,7 @@ fn prepare_mechanisms(
         time.delta_secs(),
         |data| &mut data.velocity_cache,
         joints,
+        relaxed,
     );
     collect_rows(
         &mut sliders,
@@ -1269,6 +1662,7 @@ fn prepare_mechanisms(
         time.delta_secs(),
         |data| &mut data.velocity_cache,
         joints,
+        relaxed,
     );
     collect_rows(
         &mut hinges,
@@ -1279,6 +1673,7 @@ fn prepare_mechanisms(
         time.delta_secs(),
         |data| &mut data.velocity_cache,
         joints,
+        relaxed,
     );
 
     // Connect movable bodies. A joint to a fixed body constrains without connecting.
@@ -1290,7 +1685,7 @@ fn prepare_mechanisms(
     for joint in joints.iter() {
         let movable = joint
             .bodies
-            .map(|body| is_movable(&solver_bodies, body).then_some(body));
+            .map(|body| is_movable(&*solver_bodies, body).then_some(body));
         for body in movable.into_iter().flatten() {
             if let Some(body) = solver_bodies.get_mut(body) {
                 body.flags.insert(SolverBodyFlags::ARTICULATED);
@@ -1315,10 +1710,6 @@ fn prepare_mechanisms(
         substep,
     );
     articulated_slots(&mut sliders, &mut hinges, joints);
-    drive_impulses.clear();
-    drive_impulses.resize(joints.len(), 0.0);
-    sprung_axes.clear();
-    sprung_axes.resize(joints.len(), SprungAxis::default());
 }
 
 /// Find the mechanisms that a position drive acts on, and tell their hinges and sliders
@@ -1345,7 +1736,13 @@ fn build_driven_trees(
                 && hinges
                     .get(joint.entity)
                     .is_ok_and(|(_, hinge, _)| hinge.has_position_drive());
+            let held = match joint.kind {
+                JointKind::Fixed => None,
+                JointKind::Prismatic => sliders.get(joint.entity).ok().map(|s| s.2.drive.held),
+                JointKind::Revolute => hinges.get(joint.entity).ok().map(|h| h.2.drive.held),
+            };
             MechanismJoint {
+                held: held.unwrap_or_default(),
                 entity: joint.entity,
                 slot: joint.slot,
                 kind: joint.kind,
@@ -1374,7 +1771,7 @@ fn build_driven_trees(
                 .get_inertia(index)
                 .unwrap_or(&SolverBodyInertia::DUMMY)
         });
-        let (gradient, drive, rotor) = match joint.kind {
+        let (gradient, drive, rotor, axis) = match joint.kind {
             JointKind::Fixed => continue,
             JointKind::Prismatic => {
                 let Ok((_, slider, mut data)) = sliders.get_mut(joint.entity) else {
@@ -1382,7 +1779,7 @@ fn build_driven_trees(
                 };
                 data.drive.assign(true);
                 let drive = slider.axis_drive(state, inertias, &data, substep);
-                (data.slide(state).0, drive, None)
+                (data.slide(state).0, drive, None, data.drive.held.state)
             }
             JointKind::Revolute => {
                 let Ok((_, hinge, mut data)) = hinges.get_mut(joint.entity) else {
@@ -1391,43 +1788,90 @@ fn build_driven_trees(
                 data.drive.assign(true);
                 let drive = hinge.axis_drive(state, &data, substep);
                 let rotor = data.velocity_cache.rotor().map(|(softness, _)| softness);
-                (data.axis_gradient(state), drive, rotor)
+                (
+                    data.axis_gradient(state),
+                    drive,
+                    rotor,
+                    data.drive.held.state,
+                )
             }
         };
         if sprung {
             joint.gradients[joint.kind.axis_row()] = gradient;
             joint.drive = series_softness(drive.map(|drive| drive.softness), rotor);
             joint.limited = rotor;
+            joint.axis = axis;
             joint.stop = None;
         }
     }
 }
 
-/// Compute the response of every mechanism that has a contact.
+/// Collect the assemblies of this step, and compute the response of every mechanism that
+/// has a contact.
 fn prepare_contact_responses(
     mut articulated: ResMut<ArticulatedContacts>,
+    mut driven: ResMut<DrivenTrees>,
     solver_bodies: Res<SolverBodies>,
     contact_graph: Res<ContactGraph>,
     mut graph: ResMut<ConstraintGraph>,
 ) {
-    const NONE: usize = usize::MAX;
     let ArticulatedContacts {
-        mechanisms,
-        contacts,
-        order,
+        assemblies,
+        assembly_of,
         joints,
+        places,
         parents,
-        ..
+        relaxed,
+        crew,
     } = &mut *articulated;
-    mechanisms.clear();
-    contacts.clear();
-    order.clear();
-    let mut constraints = articulated_constraints(&mut graph);
-    if constraints.is_empty() {
+    assemblies.clear();
+    assembly_of.clear();
+    places.clear();
+    let trees = driven.take_sprung();
+    let mut constraints = Vec::new();
+    // Bodies that joint and contact passes outside the assemblies move too.
+    let mut outside: Vec<_> = relaxed
+        .iter()
+        .filter(|(joint, _)| !driven.relaxes(*joint))
+        .flat_map(|(_, bodies)| *bodies)
+        .collect();
+    for color in &mut graph.colors {
+        let contacts = color.contact_constraints.iter();
+        outside.extend(contacts.flat_map(|contact| [contact.body_index1, contact.body_index2]));
+        constraints.extend(&mut color.articulated_constraints);
+    }
+    if constraints.is_empty() && trees.is_empty() {
         return;
     }
 
-    order.extend(0..constraints.len());
+    // Everything that shares a body belongs together, also a body that nothing can move.
+    let mut links = parents.clone();
+    let mut link = |[a, b]: [SolverBodyIndex; 2]| {
+        if a.is_valid() && b.is_valid() {
+            let (a, b) = (find(&mut links, a.0), find(&mut links, b.0));
+            links[a.max(b) as usize] = a.min(b);
+        }
+    };
+    for joint in joints.iter() {
+        link(joint.bodies);
+    }
+    for constraint in &constraints {
+        link([constraint.body_index1, constraint.body_index2]);
+    }
+    let mut assembly_of_root = vec![NONE; solver_bodies.len()];
+    let mut assembly_at = |bodies: [SolverBodyIndex; 2], assemblies: &mut Vec<Assembly>| {
+        let body = bodies[usize::from(!bodies[0].is_valid())];
+        let assembly = &mut assembly_of_root[find(&mut links, body.0) as usize];
+        if *assembly == NONE {
+            *assembly = assemblies.len();
+            assemblies.push(Assembly::default());
+        }
+        *assembly
+    };
+
+    // Neither the order of solving nor that of the sums over a mechanism's bodies may
+    // depend on when each contact entered the graph.
+    let mut order: Vec<_> = (0..constraints.len()).collect();
     order.sort_by_cached_key(|index| {
         let constraint = &constraints[*index];
         let colliders = contact_graph
@@ -1438,10 +1882,17 @@ fn prepare_contact_responses(
             });
         (colliders, constraint.manifold_index)
     });
-
     let mut mechanism_of_root = vec![NONE; solver_bodies.len()];
-    for constraint in &constraints {
+    for index in order {
+        let constraint = &constraints[index];
         let bodies = [constraint.body_index1, constraint.body_index2];
+        let assembly = assembly_at(bodies, assemblies);
+        let Assembly {
+            mechanisms,
+            contacts,
+            constraints,
+            ..
+        } = &mut assemblies[assembly];
         let responds = responding_sides(constraint);
         let slots = core::array::from_fn(|side| {
             let body = bodies[side];
@@ -1474,55 +1925,96 @@ fn prepare_contact_responses(
                 .get_inertia(bodies[side])
                 .map_or(SpatialMap::ZERO, SpatialMap::mass)
         });
+        constraints.push(index);
         contacts.push(ContactResponse {
             slots,
             free,
             prepared: [None; 2],
+            clearance: None,
         });
     }
+    for tree in trees {
+        let assembly = assembly_at([tree.first_body(); 2], assemblies);
+        assemblies[assembly].trees.push(tree);
+    }
+    assembly_of.extend(
+        (0..solver_bodies.len() as u32)
+            .map(|body| assembly_of_root[find(&mut links, body) as usize]),
+    );
 
-    for mechanism in mechanisms.iter_mut() {
-        mechanism.contact_bodies = mechanism.bodies.len();
+    for body in outside {
+        let assembly = assembly_of.get(body.0 as usize);
+        if let Some(assembly) = assembly.and_then(|assembly| assemblies.get_mut(*assembly)) {
+            assembly.shared = true;
+        }
+    }
+
+    for assembly in assemblies.iter_mut() {
+        for mechanism in &mut assembly.mechanisms {
+            mechanism.contact_bodies = mechanism.bodies.len();
+        }
     }
     for joint in joints.iter() {
         let movable = joint
             .bodies
             .into_iter()
-            .filter(|body| is_movable(&solver_bodies, *body));
-        let Some(root) = movable.clone().next() else {
+            .filter(|body| is_movable(&*solver_bodies, *body));
+        let root = movable.clone().next();
+        let place = root.and_then(|root| {
+            let assembly = assembly_of[root.0 as usize];
+            let impulses = &mut assemblies.get_mut(assembly)?.drive_impulses;
+            impulses.push(0.0);
+            Some((assembly, impulses.len() - 1))
+        });
+        places.push(place);
+        let (Some(root), Some((assembly, slot))) = (root, place) else {
             continue;
         };
         let mechanism = mechanism_of_root[find(parents, root.0) as usize];
         if mechanism == NONE {
             continue;
         }
-        let mechanism = &mut mechanisms[mechanism];
+        let mechanism = &mut assemblies[assembly].mechanisms[mechanism];
         for body in movable {
             if !mechanism.bodies.contains(&body) {
                 mechanism.bodies.push(body);
             }
         }
         mechanism.sprung |= joint.sprung;
-        mechanism.joints.push(*joint);
-    }
-    for mechanism in mechanisms.iter_mut() {
-        mechanism.prepare(&solver_bodies);
+        mechanism.joints.push(JointRows { slot, ..*joint });
     }
 
-    for (contact, constraint) in contacts.iter_mut().zip(&mut constraints) {
-        let response = contact.response(mechanisms);
-        contact.prepare_masses(constraint, &response);
-        contact.prepared = contact.solves(mechanisms);
+    for assembly in assemblies.iter_mut() {
+        let axes = SprungAxis::default();
+        assembly
+            .sprung_axes
+            .resize(assembly.drive_impulses.len(), axes);
+        for tree in &mut assembly.trees {
+            tree.renumber(|slot| places[slot].map_or(NONE, |(_, slot)| slot));
+        }
     }
+
+    crew.hire(assemblies.iter().filter(|a| a.is_large()).count());
+    let BoundAssemblies { bound, crew, .. } = &mut articulated.bind(constraints);
+    for_each_assembly(crew, bound.iter_mut(), |assembly, constraints| {
+        for mechanism in &mut assembly.mechanisms {
+            mechanism.prepare(&*solver_bodies);
+        }
+        for (contact, constraint) in assembly.contacts.iter_mut().zip(constraints) {
+            contact.prepare_masses(constraint, &contact.response(&assembly.mechanisms));
+            contact.prepared = contact.solves(&assembly.mechanisms);
+        }
+    });
 }
 
 /// The articulated constraints in color order.
-fn articulated_constraints(graph: &mut ConstraintGraph) -> Vec<&mut ContactConstraint> {
+pub(super) fn articulated_constraints(
+    graph: &mut ConstraintGraph,
+) -> impl Iterator<Item = &mut ContactConstraint> {
     graph
         .colors
         .iter_mut()
         .flat_map(|color| &mut color.articulated_constraints)
-        .collect()
 }
 
 /// The sides that a contact moves. A dominant body acts as if it had infinite mass.
@@ -1540,52 +2032,40 @@ pub(super) fn warm_start_articulated(
     config: Res<SolverConfig>,
 ) {
     let coefficient = config.warm_start_coefficient;
-    articulated.run(
-        &mut solver_bodies,
-        &mut articulated_constraints(&mut graph),
-        ContactPass::WarmStart { coefficient },
-    );
+    articulated
+        .bind(articulated_constraints(&mut graph))
+        .run(&mut solver_bodies, ContactPass::WarmStart { coefficient });
 }
 
 /// Couple joints and contacts before positions move. Otherwise a wheel stops at an
 /// obstacle while its chassis advances, and the position solve pulls the wheel in.
 pub(super) fn solve_articulated(
     mut articulated: ResMut<ArticulatedContacts>,
-    mut driven: ResMut<DrivenTrees>,
     mut solver_bodies: ResMut<SolverBodies>,
     mut graph: ResMut<ConstraintGraph>,
     config: Res<SolverConfig>,
     length_unit: Res<PhysicsLengthUnit>,
     time: Res<Time>,
 ) {
-    let ArticulatedContacts {
-        mechanisms,
-        solution,
-        sprung_axes,
-        ..
-    } = &mut *articulated;
-    for mechanism in mechanisms {
-        if mechanism.sprung {
-            // Its solve has left no such velocities.
-            mechanism.adopt(sprung_axes);
-        } else {
-            mechanism.project(&mut solver_bodies, solution);
-        }
-    }
     let dt = time.delta_secs();
     let pass = ContactPass::Biased {
         dt,
         overlap_speed: config.max_overlap_solve_speed * length_unit.0,
     };
-    let mut constraints = articulated_constraints(&mut graph);
-    let change = articulated.run(&mut solver_bodies, &mut constraints, pass);
-    articulated.settle_sprung(
-        &mut driven,
+    let mut assemblies = articulated.bind(articulated_constraints(&mut graph));
+    solve_each(
+        assemblies.crew,
+        assemblies.bound.iter_mut(),
         &mut solver_bodies,
-        &mut constraints,
-        pass,
-        change,
-        dt,
+        |assembly, constraints, bodies| {
+            // The solve of sprung mechanisms has left no velocities to project.
+            for mechanism in assembly.mechanisms.iter_mut().filter(|m| !m.sprung) {
+                mechanism.project(bodies, &mut assembly.solution);
+            }
+            assembly.begin_stage();
+            assembly.change = assembly.run(bodies, constraints, pass);
+            assembly.settle_sprung(bodies, constraints, pass, dt);
+        },
     );
 }
 
@@ -1597,13 +2077,13 @@ fn relax_articulated(
     length_unit: Res<PhysicsLengthUnit>,
     time: Res<Time>,
 ) {
-    articulated.relax(
-        &mut solver_bodies,
-        &mut articulated_constraints(&mut graph),
-        &config,
-        length_unit.0,
-        time.delta_secs(),
-    );
+    let pass = ContactPass::Relaxed {
+        dt: time.delta_secs(),
+        overlap_speed: config.max_overlap_solve_speed * length_unit.0,
+    };
+    articulated
+        .bind(articulated_constraints(&mut graph))
+        .run(&mut solver_bodies, pass);
 }
 
 /// Apply restitution and report the joint reactions.
@@ -1624,13 +2104,15 @@ fn finish_articulated(
         threshold: config.restitution_threshold * length_unit.0,
         iterations: config.restitution_iterations,
     };
-    articulated.run(
-        &mut solver_bodies,
-        &mut articulated_constraints(&mut graph),
-        pass,
-    );
+    articulated
+        .bind(articulated_constraints(&mut graph))
+        .run(&mut solver_bodies, pass);
     let substep = time.delta_secs() / substeps.0 as f32;
-    for joint in articulated.mechanisms.drain(..).flat_map(|m| m.joints) {
+    let mechanisms = articulated
+        .assemblies
+        .iter_mut()
+        .flat_map(|assembly| assembly.mechanisms.drain(..));
+    for joint in mechanisms.flat_map(|mechanism| mechanism.joints) {
         match joint.kind {
             JointKind::Fixed => {
                 if let Ok(mut data) = fixed.get_mut(joint.entity) {

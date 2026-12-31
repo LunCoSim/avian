@@ -738,6 +738,84 @@ impl SolverBodies {
     }
 }
 
+/// The states and inertias of solver bodies.
+#[cfg(feature = "3d")]
+pub(crate) trait BodyStates {
+    /// The body with the given index, if it exists.
+    fn get(&self, index: SolverBodyIndex) -> Option<&SolverBody>;
+    /// The inertia of the body with the given index, if it exists.
+    fn get_inertia(&self, index: SolverBodyIndex) -> Option<&SolverBodyInertia>;
+}
+
+#[cfg(feature = "3d")]
+impl BodyStates for SolverBodies {
+    #[inline]
+    fn get(&self, index: SolverBodyIndex) -> Option<&SolverBody> {
+        SolverBodies::get(self, index)
+    }
+
+    #[inline]
+    fn get_inertia(&self, index: SolverBodyIndex) -> Option<&SolverBodyInertia> {
+        SolverBodies::get_inertia(self, index)
+    }
+}
+
+/// The solver bodies that one thread works on, while other threads work on other bodies.
+#[cfg(feature = "3d")]
+pub(crate) struct DisjointBodies<'a>(&'a SolverBodiesAccess<'a>);
+
+#[cfg(feature = "3d")]
+impl<'a> DisjointBodies<'a> {
+    /// # Safety
+    ///
+    /// No body that is used through this value may be used in any other way during its life.
+    #[inline]
+    pub(crate) unsafe fn new(access: &'a SolverBodiesAccess<'a>) -> Self {
+        Self(access)
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, index: SolverBodyIndex) -> Option<&mut SolverBody> {
+        // SAFETY: The index is in bounds. By the contract of `new` and the borrow of
+        // `self` there is no other reference to the body.
+        ((index.0 as usize) < self.0.len)
+            .then(|| unsafe { &mut *self.0.bodies.add(index.0 as usize) })
+    }
+
+    /// The two bodies of a constraint. A body that does not exist yields `None`.
+    #[inline]
+    pub(crate) fn get_pair_mut(
+        &mut self,
+        a: SolverBodyIndex,
+        b: SolverBodyIndex,
+    ) -> [Option<&mut SolverBody>; 2] {
+        assert!(!a.is_valid() || a != b, "a constraint needs two bodies");
+        // SAFETY: The indices are in bounds and distinct. By the contract of `new` and the
+        // borrow of `self` there is no other reference to the bodies.
+        [a, b].map(|index| {
+            ((index.0 as usize) < self.0.len)
+                .then(|| unsafe { &mut *self.0.bodies.add(index.0 as usize) })
+        })
+    }
+}
+
+#[cfg(feature = "3d")]
+impl BodyStates for DisjointBodies<'_> {
+    #[inline]
+    fn get(&self, index: SolverBodyIndex) -> Option<&SolverBody> {
+        // SAFETY: The index is in bounds. By the contract of `new` and the borrow of
+        // `self` there is no mutable reference to the body.
+        ((index.0 as usize) < self.0.len).then(|| unsafe { &*self.0.bodies.add(index.0 as usize) })
+    }
+
+    #[inline]
+    fn get_inertia(&self, index: SolverBodyIndex) -> Option<&SolverBodyInertia> {
+        // SAFETY: As for `get`.
+        ((index.0 as usize) < self.0.len)
+            .then(|| unsafe { &*self.0.inertias.add(index.0 as usize) })
+    }
+}
+
 /// Mutable disjoint access to the bodies and inertias of a [`SolverBodies`] resource
 /// for use inside the parallel solver.
 ///

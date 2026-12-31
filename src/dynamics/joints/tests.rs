@@ -1997,6 +1997,42 @@ mod articulated_contacts {
         assert!(speed(&app, bodies[0]).length() < 0.01);
     }
 
+    #[test]
+    fn a_lander_moves_the_same_alone_and_beside_others() {
+        let run = |others: usize| {
+            let mut app = app(Vec3::new(0.0, -1.62, 0.0));
+            ground(&mut app, 0.8);
+            let bodies = sprung_lander(&mut app);
+            for other in 0..others {
+                // They touch down at other times, so their solves need more or fewer passes.
+                let offset = Vec3::new(0.0, 0.1 * (other + 1) as f32, 8.0 * (other + 1) as f32);
+                for body in sprung_lander(&mut app) {
+                    let mut body = app.world_mut().entity_mut(body);
+                    body.get_mut::<Transform>().unwrap().translation += offset;
+                    body.get_mut::<LinearVelocity>().unwrap().0.y *= 1.0 + other as f32;
+                }
+            }
+            (0..240)
+                .map(|_| {
+                    app.update();
+                    let state = |body: &Entity| {
+                        let entity = app.world().entity(*body);
+                        (
+                            *entity.get::<Position>().unwrap(),
+                            *entity.get::<Rotation>().unwrap(),
+                            *entity.get::<LinearVelocity>().unwrap(),
+                            *entity.get::<AngularVelocity>().unwrap(),
+                        )
+                    };
+                    bodies.iter().map(state).collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let alone = run(0);
+        assert!(alone == run(1), "one neighbour changed the motion");
+        assert!(alone == run(3), "three neighbours changed the motion");
+    }
+
     /// Griffin's touchdown: a 4000 kg hull on four 180 kg sprung legs with a 50 mm
     /// stroke lands at 7.4 m/s. The stroke bottoms out within a tick, after which
     /// each leg's ground contact must stop the hull through the stop, not the leg alone.

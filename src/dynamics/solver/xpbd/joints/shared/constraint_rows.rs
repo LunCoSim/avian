@@ -1,3 +1,4 @@
+use super::super::super::articulated::HeldAxis;
 use crate::dynamics::solver::solver_body::{SolverBody, SolverBodyInertia};
 use crate::prelude::{AngularMotor, LinearMotor, MotorModel};
 use bevy::prelude::*;
@@ -47,24 +48,25 @@ pub(crate) fn solve_constraint_rows(
     let matrix_i2 = Mat3::from(i2).as_dmat3();
     let mut mass = [[0.0_f64; 6]; 6];
     let mut rhs = [0.0_f64; 6];
+    let (m1_wide, m2_wide) = (m1.as_dvec3(), m2.as_dvec3());
+    let gradients = rows.each_ref().map(|row| {
+        [row.linear1, row.linear2, row.angular1, row.angular2].map(|part| part.as_dvec3())
+    });
+    let responses = gradients.map(|[linear1, linear2, angular1, angular2]| {
+        [
+            m1_wide * linear1,
+            m2_wide * linear2,
+            matrix_i1 * angular1,
+            matrix_i2 * angular2,
+        ]
+    });
     for (index, row) in rows.iter().enumerate() {
-        for (column, other) in rows.iter().enumerate() {
-            mass[index][column] = row
-                .linear1
-                .as_dvec3()
-                .dot(m1.as_dvec3() * other.linear1.as_dvec3())
-                + row
-                    .linear2
-                    .as_dvec3()
-                    .dot(m2.as_dvec3() * other.linear2.as_dvec3())
-                + row
-                    .angular1
-                    .as_dvec3()
-                    .dot(matrix_i1 * other.angular1.as_dvec3())
-                + row
-                    .angular2
-                    .as_dvec3()
-                    .dot(matrix_i2 * other.angular2.as_dvec3());
+        let [linear1, linear2, angular1, angular2] = gradients[index];
+        for (column, response) in responses.iter().enumerate() {
+            mass[index][column] = linear1.dot(response[0])
+                + linear2.dot(response[1])
+                + angular1.dot(response[2])
+                + angular2.dot(response[3]);
         }
         let alpha = f64::from(row.compliance) / f64::from(dt).powi(2);
         mass[index][index] += alpha;
@@ -156,20 +158,8 @@ pub(crate) fn prepare_velocity_rows(
             ab * rows[i].angular2,
         ]
     });
-    let matrix = core::array::from_fn(|i| {
-        core::array::from_fn(|j| {
-            let row = cache.gradients[i];
-            let response = cache.responses[j];
-            f64::from(
-                row[0].dot(response[0])
-                    + row[1].dot(response[1])
-                    + row[2].dot(response[2])
-                    + row[3].dot(response[3]),
-            )
-        })
-    });
-    cache.factor = MobileMassFactor::new(matrix);
-    cache.mass = matrix;
+    cache.factor = None;
+    cache.mass = None;
 }
 
 /// Mobility of a joint's two bodies along one row, before any joint is taken into account.
@@ -284,6 +274,8 @@ pub(crate) struct DriveState {
     pub(crate) in_driven_tree: bool,
     /// The drive's law this substep, once the mechanism has been solved with it.
     pub(crate) opened: Option<AxisDrive>,
+    /// The state in which the mechanism's last solve found the axis.
+    pub(crate) held: HeldAxis,
 }
 
 impl DriveState {
@@ -344,8 +336,7 @@ pub(crate) fn prepare_velocity_axis(
     initial_impulse: f64,
 ) {
     cache.axis = row;
-    let mobility = cache.mass[row][row];
-    if mobility <= 0.0 {
+    if cache.mobility(row) <= 0.0 {
         cache.rotor_velocity = None;
         return;
     }
@@ -354,21 +345,10 @@ pub(crate) fn prepare_velocity_axis(
         cache.rotor_velocity = None;
         return;
     };
-    let mut hard_mass = cache.mass;
-    for i in 0..6 {
-        hard_mass[i][row] = 0.0;
-        hard_mass[row][i] = 0.0;
-    }
-    let with_softness = |softness: f64| {
-        let mut mass = cache.mass;
-        mass[row][row] += softness;
-        MobileMassFactor::new(mass)
-    };
-    cache.factor = with_softness(softness);
     cache.axis_softness = softness;
     cache.armature = rotor.map(|softness| VelocityArmature {
         softness,
-        factor: with_softness(softness),
+        factor: None,
     });
     cache.rotor_velocity = rotor.map(|_| cache.rotor_velocity.unwrap_or(axis_velocity));
     cache.motor = drive.map(|drive| {
@@ -382,7 +362,7 @@ pub(crate) fn prepare_velocity_axis(
             cap: drive.cap,
             accumulated: initial_impulse,
             softness: drive.softness,
-            hard_factor: MobileMassFactor::new(hard_mass),
+            hard_factor: None,
             holds,
         }
     });
@@ -411,6 +391,9 @@ pub(crate) fn solve_velocity_rows(
     cache: &mut VelocityRowCache,
 ) -> [f32; 6] {
     let [a, b] = bodies;
+    let mass = *cache
+        .mass
+        .get_or_insert_with(|| mass_of_rows(&cache.gradients, &cache.responses));
     let row_velocity = |row: usize, a: &SolverBody, b: &SolverBody| {
         let row = cache.gradients[row];
         f64::from(
@@ -427,22 +410,31 @@ pub(crate) fn solve_velocity_rows(
     if let Some(stop) = cache.stop.as_ref().filter(|_| !driven) {
         rhs[stop.row] += stop.bias;
     }
-    let rotor = cache.armature.zip(cache.rotor_velocity);
+    let rotor = cache
+        .armature
+        .map(|armature| armature.softness)
+        .zip(cache.rotor_velocity);
     // Each soft element contributes its target velocity weighted by its stiffness.
     let mut axis = rhs;
     if cache.axis_softness > 0.0 {
         let drive = cache.motor.map_or(0.0, |motor| {
             motor.target / motor.softness - motor.accumulated
         });
-        let rotor_momentum = rotor.map_or(0.0, |(armature, velocity)| velocity / armature.softness);
+        let rotor_momentum = rotor.map_or(0.0, |(softness, velocity)| velocity / softness);
         axis[axis_row] += cache.axis_softness * (drive + rotor_momentum);
     }
-    let mut result = cache.factor.solve(axis);
+    let mut result = cache
+        .factor
+        .get_or_insert_with(|| MobileMassFactor::softened(mass, axis_row, cache.axis_softness))
+        .solve(axis);
     let mut stop_impulse = 0.0;
-    if let Some(stop) = cache.stop.as_ref().filter(|_| !driven) {
+    if let Some(stop) = cache.stop.as_mut().filter(|_| !driven) {
         if result[stop.row] * stop.sign < 0.0 {
             // The stop would pull the bodies together: it is not engaged in this pass.
-            result = stop.other_factor.solve(axis);
+            result = stop
+                .other_factor
+                .get_or_insert_with(|| MobileMassFactor::without(mass, stop.row))
+                .solve(axis);
             result[stop.row] = 0.0;
         }
         stop_impulse = result[stop.row];
@@ -451,10 +443,8 @@ pub(crate) fn solve_velocity_rows(
         // With an armature the row impulse is shared: the drive takes what its
         // own soft law gives at the row's resulting velocity.
         let drive_impulse = if rotor.is_some() {
-            let velocity = axis_velocity
-                + (0..6)
-                    .map(|j| cache.mass[axis_row][j] * result[j])
-                    .sum::<f64>();
+            let velocity =
+                axis_velocity + (0..6).map(|j| mass[axis_row][j] * result[j]).sum::<f64>();
             (motor.target - velocity) / motor.softness - motor.accumulated
         } else {
             result[axis_row]
@@ -463,26 +453,35 @@ pub(crate) fn solve_velocity_rows(
         if bounded != drive_impulse {
             let mut limited = rhs;
             for i in 0..6 {
-                limited[i] -= cache.mass[i][axis_row] * bounded;
+                limited[i] -= mass[i][axis_row] * bounded;
             }
-            if let Some((armature, velocity)) = rotor {
+            if let Some((armature, (_, velocity))) = cache.armature.as_mut().zip(rotor) {
                 limited[axis_row] += velocity;
-                result = armature.factor.solve(limited);
+                result = armature
+                    .factor
+                    .get_or_insert_with(|| {
+                        MobileMassFactor::softened(mass, axis_row, armature.softness)
+                    })
+                    .solve(limited);
                 result[axis_row] += bounded;
             } else {
-                result = motor.hard_factor.solve(limited);
+                result = motor
+                    .hard_factor
+                    .get_or_insert_with(|| MobileMassFactor::without(mass, axis_row))
+                    .solve(limited);
                 result[axis_row] = bounded;
             }
         }
-        if let Some(stop) = &cache.stop {
-            let velocity = axis_velocity
-                + (0..6)
-                    .map(|j| cache.mass[axis_row][j] * result[j])
-                    .sum::<f64>();
+        if let Some(stop) = &mut cache.stop {
+            let velocity =
+                axis_velocity + (0..6).map(|j| mass[axis_row][j] * result[j]).sum::<f64>();
             if (velocity - stop.bias) * stop.sign < 0.0 {
                 let mut held = rhs;
                 held[axis_row] += stop.bias;
-                result = stop.other_factor.solve(held);
+                result = stop
+                    .other_factor
+                    .get_or_insert_with(|| MobileMassFactor::new(mass))
+                    .solve(held);
                 let demand = (motor.target - stop.bias) / motor.softness - motor.accumulated;
                 bounded = bound_motor_impulse(demand, motor.cap, motor.accumulated);
                 stop_impulse = result[axis_row] - bounded;
@@ -536,6 +535,23 @@ struct MobileMassFactor {
     rank: usize,
 }
 impl MobileMassFactor {
+    /// The factor with `softness` added to `row`.
+    fn softened(mut mass: [[f64; 6]; 6], row: usize, softness: f64) -> Self {
+        if softness > 0.0 {
+            mass[row][row] += softness;
+        }
+        Self::new(mass)
+    }
+
+    /// The factor with `row` left out.
+    fn without(mut mass: [[f64; 6]; 6], row: usize) -> Self {
+        for i in 0..6 {
+            mass[i][row] = 0.0;
+            mass[row][i] = 0.0;
+        }
+        Self::new(mass)
+    }
+
     fn new(mut matrix: [[f64; 6]; 6]) -> Self {
         let mut order = [0, 1, 2, 3, 4, 5];
         let mut rank = 0;
@@ -615,13 +631,30 @@ impl MobileMassFactor {
     }
 }
 
+/// The mobility that one row's response gives another.
+fn coupling(row: &[Vec3; 4], response: &[Vec3; 4]) -> f64 {
+    f64::from(
+        row[0].dot(response[0])
+            + row[1].dot(response[1])
+            + row[2].dot(response[2])
+            + row[3].dot(response[3]),
+    )
+}
+
+fn mass_of_rows(gradients: &[[Vec3; 4]; 6], responses: &[[Vec3; 4]; 6]) -> [[f64; 6]; 6] {
+    core::array::from_fn(|i| core::array::from_fn(|j| coupling(&gradients[i], &responses[j])))
+}
+
 /// Substep-local gradients, responses and factorization for velocity relaxation.
+///
+/// The mass and its factors are made by the first pass that needs them. A joint that is
+/// solved as part of a mechanism needs none.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct VelocityRowCache {
     pub(crate) gradients: [[Vec3; 4]; 6],
     responses: [[Vec3; 4]; 6],
-    factor: MobileMassFactor,
-    mass: [[f64; 6]; 6],
+    factor: Option<MobileMassFactor>,
+    mass: Option<[[f64; 6]; 6]>,
     /// The row of the joint's free axis, if a drive or an armature acts on it.
     axis: usize,
     motor: Option<VelocityMotor>,
@@ -669,7 +702,7 @@ impl VelocityRowCache {
 
     /// Mobility of the joint's two bodies along a prepared row.
     pub(crate) fn mobility(&self, row: usize) -> f64 {
-        self.mass[row][row]
+        coupling(&self.gradients[row], &self.responses[row])
     }
 
     /// Softness and angular momentum of the armature's rotor.
@@ -719,7 +752,7 @@ struct VelocityStop {
     /// Factor for a pass in which the stop is not in the state that the cache's factor
     /// assumes. Without a drive that factor holds the axis, and this one frees it. With
     /// a drive that factor is the drive's, and this one holds the axis.
-    other_factor: MobileMassFactor,
+    other_factor: Option<MobileMassFactor>,
 }
 
 /// Make `row` of the prepared rows a one-sided stop. `sign` is the direction its
@@ -732,18 +765,11 @@ pub(crate) fn prepare_velocity_stop(
     gap: f64,
     dt: f32,
 ) {
-    let mut other = cache.mass;
-    if cache.motor.is_none() {
-        for i in 0..6 {
-            other[i][row] = 0.0;
-            other[row][i] = 0.0;
-        }
-    }
     cache.stop = Some(VelocityStop {
         row,
         sign,
         bias: -sign * gap.max(0.0) / f64::from(dt).max(f64::MIN_POSITIVE),
-        other_factor: MobileMassFactor::new(other),
+        other_factor: None,
     });
 }
 
@@ -754,7 +780,7 @@ struct VelocityArmature {
     softness: f64,
     /// Factor with only the rotor on the axis row, for a pass in which the drive
     /// is at its torque limit.
-    factor: MobileMassFactor,
+    factor: Option<MobileMassFactor>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -763,7 +789,7 @@ struct VelocityMotor {
     cap: f64,
     accumulated: f64,
     softness: f64,
-    hard_factor: MobileMassFactor,
+    hard_factor: Option<MobileMassFactor>,
     /// The target makes the accumulated impulse hold the velocity at preparation.
     holds: bool,
 }

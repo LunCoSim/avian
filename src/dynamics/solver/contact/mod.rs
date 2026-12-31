@@ -284,6 +284,32 @@ impl ContactConstraint {
         );
     }
 
+    /// Whether any point carries an impulse.
+    #[cfg(feature = "3d")]
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.points.iter().any(|point| {
+            point.normal_part.impulse != 0.0
+                || point
+                    .tangent_part
+                    .as_ref()
+                    .is_some_and(|part| part.impulse != default())
+        })
+    }
+
+    /// The separation of a point at the bodies' current poses.
+    #[cfg(feature = "3d")]
+    pub(crate) fn separation(
+        &self,
+        point: &ContactConstraintPoint,
+        body1: &SolverBody,
+        body2: &SolverBody,
+    ) -> f32 {
+        let r1 = body1.delta_rotation * point.anchor1;
+        let r2 = body2.delta_rotation * point.anchor2;
+        let delta_separation = body2.delta_position - body1.delta_position + (r2 - r1);
+        delta_separation.dot(self.normal) + point.initial_separation
+    }
+
     /// Solves the contact with impulses applied through `respond`.
     pub(crate) fn solve_with<const USE_BIAS: bool>(
         &mut self,
@@ -320,10 +346,10 @@ impl ContactConstraint {
                 delta_secs,
             );
 
-            let impulse = impulse_magnitude * self.normal;
-
             // Apply the impulse.
-            respond(body1, body2, impulse, r1, r2);
+            if impulse_magnitude != 0.0 {
+                respond(body1, body2, impulse_magnitude * self.normal, r1, r2);
+            }
         }
 
         // Friction impulses, only during the relaxation stage.
@@ -356,7 +382,9 @@ impl ContactConstraint {
                 );
 
                 // Apply the impulse.
-                respond(body1, body2, impulse, r1, r2);
+                if impulse != Vector::ZERO {
+                    respond(body1, body2, impulse, r1, r2);
+                }
             }
         }
     }

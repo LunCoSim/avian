@@ -6,7 +6,9 @@ use crate::{
         joints::EntityConstraint,
         solver::{
             schedule::SubstepSolverSystems,
-            solver_body::{SolverBodies, SolverBody, SolverBodyIndex, SolverBodyInertia},
+            solver_body::{
+                SolverBodies, SolverBodiesAccess, SolverBody, SolverBodyIndex, SolverBodyInertia,
+            },
             xpbd::{XpbdConstraint, XpbdConstraintSolverData},
         },
     },
@@ -173,6 +175,7 @@ fn prepare_joint_velocities<
     body_indices: Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
     mut joints: Query<(&mut C, &mut C::SolverData), (Without<RigidBody>, Without<JointDisabled>)>,
     time: Res<Time>,
+    mut articulated: ResMut<super::articulated::ArticulatedContacts>,
 ) where
     C::SolverData: Component<Mutability = Mutable>,
 {
@@ -180,8 +183,9 @@ fn prepare_joint_velocities<
         .iter_mut()
         .filter_map(|joint| bind_joint_bodies(joint, &body_indices))
         .collect();
-    apply_xpbd_joint_pass::<C>(
+    apply_joint_pass_by_assembly::<C>(
         &mut solver_bodies,
+        &mut articulated,
         &mut joints,
         time.delta_secs(),
         JointSolverPhase::PrepareVelocities,
@@ -208,9 +212,9 @@ fn relax_joint_contact_velocities(
         (Without<RigidBody>, Without<JointDisabled>),
     >,
     mut graph: ResMut<crate::dynamics::solver::constraint_graph::ConstraintGraph>,
-    (mut articulated, mut driven): (
+    (mut articulated, driven): (
         ResMut<super::articulated::ArticulatedContacts>,
-        ResMut<super::driven_trees::DrivenTrees>,
+        Res<super::driven_trees::DrivenTrees>,
     ),
     islands: Res<crate::dynamics::solver::islands::PhysicsIslands>,
     body_islands: Query<&crate::dynamics::solver::islands::BodyIslandNode>,
@@ -251,7 +255,18 @@ fn relax_joint_contact_velocities(
         .filter(|(entity, ..)| !driven.relaxes(*entity))
         .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
         .collect();
-    articulated.settle_drives(
+    // Contact and island membership is immutable during these coupled passes.
+    // Select each color once, retaining the native constraint rows and order.
+    let selection_started = crate::utils::Instant::now();
+    let mut contacts =
+        crate::dynamics::solver::plugin::ContactSolveSelection::new(&mut graph, |contact| {
+            islands
+                .contact_node(contact.contact_id)
+                .is_some_and(|node| coupled_islands.binary_search(&node.island_id()).is_ok())
+        });
+    diagnostics.relax_velocities += selection_started.elapsed();
+    let mut assemblies = articulated.bind(core::mem::take(&mut contacts.articulated));
+    assemblies.settle_drives(
         sliders
             .iter_mut()
             .map(|(_, data, _)| data.drive_account())
@@ -275,28 +290,11 @@ fn relax_joint_contact_velocities(
         dt,
         JointSolverPhase::ProjectVelocities,
     );
-    // Contact and island membership is immutable during these coupled passes.
-    // Select each color once, retaining the native constraint rows and order.
-    let selection_started = crate::utils::Instant::now();
-    let mut contacts =
-        crate::dynamics::solver::plugin::ContactSolveSelection::new(&mut graph, |contact| {
-            islands
-                .contact_node(contact.contact_id)
-                .is_some_and(|node| coupled_islands.binary_search(&node.island_id()).is_ok())
-        });
-    diagnostics.relax_velocities += selection_started.elapsed();
-    let mut change = 0.0;
+    let overlap_speed = config.max_overlap_solve_speed * length_unit.0;
     for _ in 0..iterations.iterations.get() {
         let start = crate::utils::Instant::now();
-        change = articulated.relax(
-            &mut solver_bodies,
-            &mut contacts.articulated,
-            &config,
-            length_unit.0,
-            dt,
-        );
-        articulated.resettle(&mut driven, &mut solver_bodies, dt);
-        articulated.settle_drives(
+        assemblies.relax_shared(&mut solver_bodies, dt, overlap_speed);
+        assemblies.settle_drives(
             sliders
                 .iter_mut()
                 .map(|(_, data, _)| data.drive_account())
@@ -324,15 +322,7 @@ fn relax_joint_contact_velocities(
         );
     }
     let start = crate::utils::Instant::now();
-    articulated.settle_relaxed(
-        &mut driven,
-        &mut solver_bodies,
-        &mut contacts.articulated,
-        change,
-        &config,
-        length_unit.0,
-        dt,
-    );
+    assemblies.settle_shared(&mut solver_bodies, dt, overlap_speed);
     diagnostics.relax_velocities += start.elapsed();
 }
 
@@ -395,6 +385,7 @@ pub fn solve_xpbd_joint<
     body_indices: Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
     mut joints: Query<(&mut C, &mut C::SolverData), (Without<RigidBody>, Without<JointDisabled>)>,
     time: Res<Time>,
+    #[cfg(feature = "3d")] mut articulated: ResMut<super::articulated::ArticulatedContacts>,
 ) where
     C::SolverData: Component<Mutability = Mutable>,
 {
@@ -405,6 +396,15 @@ pub fn solve_xpbd_joint<
         .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
         .filter_map(|joint| bind_joint_bodies(joint, &body_indices))
         .collect();
+    #[cfg(feature = "3d")]
+    apply_joint_pass_by_assembly::<C>(
+        &mut solver_bodies,
+        &mut articulated,
+        &mut joints,
+        time.delta_secs(),
+        JointSolverPhase::Position,
+    );
+    #[cfg(feature = "2d")]
     apply_xpbd_joint_pass::<C>(
         &mut solver_bodies,
         &mut joints,
@@ -420,6 +420,13 @@ enum JointSolverPhase {
     ProjectVelocities,
 }
 
+/// A joint with its solver data and the indices of its bodies.
+type BoundJoint<'a, C> = (
+    Mut<'a, C>,
+    Mut<'a, <C as XpbdConstraint<2>>::SolverData>,
+    [SolverBodyIndex; 2],
+);
+
 /// Bind the current solver-body mapping once for this joint borrow. Static
 /// bodies retain the native invalid-index representation; removed/disabled pairs
 /// and equal indices never enter a solver pass.
@@ -429,7 +436,7 @@ fn bind_joint_bodies<
 >(
     (joint, data): (Mut<'a, C>, Mut<'a, C::SolverData>),
     body_indices: &Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
-) -> Option<(Mut<'a, C>, Mut<'a, C::SolverData>, [SolverBodyIndex; 2])>
+) -> Option<BoundJoint<'a, C>>
 where
     C::SolverData: Component<Mutability = Mutable>,
 {
@@ -444,14 +451,73 @@ fn apply_xpbd_joint_pass<
     C: Component<Mutability = Mutable> + EntityConstraint<2> + XpbdConstraint<2>,
 >(
     solver_bodies: &mut SolverBodies,
-    joints: &mut [(Mut<'_, C>, Mut<'_, C::SolverData>, [SolverBodyIndex; 2])],
+    joints: &mut [BoundJoint<'_, C>],
     delta_secs: f32,
     phase: JointSolverPhase,
 ) where
     C::SolverData: Component<Mutability = Mutable>,
 {
-    let access = solver_bodies.access();
+    // SAFETY: The bodies are borrowed exclusively.
+    unsafe { solve_joints::<C>(&solver_bodies.access(), joints, delta_secs, phase) };
+}
 
+/// The number of joints of one type that is worth handing to other threads.
+#[cfg(feature = "3d")]
+const PARALLEL_JOINTS: usize = 8;
+
+/// Apply a pass to the joints of each assembly on its own thread. Assemblies share no
+/// body, so each joint finds the bodies as the serial pass would have left them.
+#[cfg(feature = "3d")]
+fn apply_joint_pass_by_assembly<
+    C: Component<Mutability = Mutable> + EntityConstraint<2> + XpbdConstraint<2>,
+>(
+    solver_bodies: &mut SolverBodies,
+    articulated: &mut super::articulated::ArticulatedContacts,
+    joints: &mut [BoundJoint<'_, C>],
+    delta_secs: f32,
+    phase: JointSolverPhase,
+) where
+    C::SolverData: Component<Mutability = Mutable>,
+{
+    let [first, second] = [0, 1].map(|side| {
+        let articulated = &*articulated;
+        move |joint: &BoundJoint<'_, C>| articulated.assembly_of(joint.2[side])
+    });
+    // A custom constraint may join two assemblies. A body that does not exist joins none.
+    let is_apart = |joint: &BoundJoint<'_, C>| {
+        let [a, b] = joint.2;
+        !a.is_valid() || !b.is_valid() || first(joint) == second(joint)
+    };
+    if joints.len() < PARALLEL_JOINTS || !joints.iter().all(is_apart) {
+        apply_xpbd_joint_pass::<C>(solver_bodies, joints, delta_secs, phase);
+        return;
+    }
+    let assembly = |joint: &BoundJoint<'_, C>| first(joint).or(second(joint));
+    // The sort is stable, so each assembly keeps the order of its joints.
+    joints.sort_by_key(assembly);
+    let mut groups: Vec<_> = joints
+        .chunk_by_mut(|a, b| assembly(a) == assembly(b))
+        .collect();
+    let access = solver_bodies.access();
+    articulated.crew().for_each(&mut groups, |joints| {
+        // SAFETY: The bodies are borrowed exclusively, and no two groups share a body.
+        unsafe { solve_joints::<C>(&access, joints, delta_secs, phase) };
+    });
+}
+
+/// # Safety
+///
+/// No body of the joints may be used in any other way during the call.
+unsafe fn solve_joints<
+    C: Component<Mutability = Mutable> + EntityConstraint<2> + XpbdConstraint<2>,
+>(
+    access: &SolverBodiesAccess,
+    joints: &mut [BoundJoint<'_, C>],
+    delta_secs: f32,
+    phase: JointSolverPhase,
+) where
+    C::SolverData: Component<Mutability = Mutable>,
+{
     let mut dummy_body1 = SolverBody::default();
     let mut dummy_body2 = SolverBody::default();
 
@@ -461,7 +527,8 @@ fn apply_xpbd_joint_pass<
 
         // Get the solver bodies for the two jointed bodies.
         //
-        // SAFETY: The two jointed bodies are distinct, and joints are processed serially here.
+        // SAFETY: The two jointed bodies are distinct, and by the contract of this function
+        // nothing else uses them.
         let (b1, b2) = unsafe { access.get_pair_unchecked_mut(*index1, *index2) };
         if let Some((body, inertia)) = b1 {
             body1 = body;

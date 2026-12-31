@@ -45,6 +45,7 @@ use super::crew::Crew;
 use super::driven_trees::{DrivenTree, DrivenTrees, MechanismJoint};
 use super::joints::VelocityRowCache;
 use super::joints::*;
+use crate::dynamics::solver::{SolveKey, SolveOrder, SolveOrders, solve_key, solve_key_of};
 use crate::{
     dynamics::{
         joints::EntityConstraint,
@@ -192,6 +193,7 @@ pub(super) struct SprungAxis {
 #[derive(Clone, Copy, Debug)]
 struct JointRows {
     entity: Entity,
+    order: SolveKey,
     kind: JointKind,
     bodies: [SolverBodyIndex; 2],
     /// Index of this joint's drive in [`ArticulatedContacts::drive_impulses`].
@@ -1495,7 +1497,12 @@ pub(super) fn install(app: &mut App) {
 type JointQuery<'w, 's, J, D> = Query<
     'w,
     's,
-    (Entity, &'static mut J, &'static mut D),
+    (
+        Entity,
+        Option<&'static SolveOrder>,
+        &'static mut J,
+        &'static mut D,
+    ),
     (Without<RigidBody>, Without<JointDisabled>),
 >;
 
@@ -1508,7 +1515,7 @@ fn is_movable(solver_bodies: &impl BodyStates, index: SolverBodyIndex) -> bool {
 /// Collect a joint type's hard rows at the start-of-step configuration.
 fn collect_rows<J>(
     joints: &mut Query<
-        (Entity, &mut J, &mut J::SolverData),
+        (Entity, Option<&SolveOrder>, &mut J, &mut J::SolverData),
         (Without<RigidBody>, Without<JointDisabled>),
     >,
     kind: JointKind,
@@ -1526,7 +1533,7 @@ fn collect_rows<J>(
     J::SolverData: Component<Mutability = bevy::ecs::component::Mutable>,
 {
     let start = output.len();
-    for (entity, mut joint, mut data) in joints.iter_mut() {
+    for (entity, order, mut joint, mut data) in joints.iter_mut() {
         let Ok(pair) = body_indices.get_many(joint.entities()) else {
             continue;
         };
@@ -1564,6 +1571,7 @@ fn collect_rows<J>(
         if gradients.iter().flatten().any(|part| *part != Vec3::ZERO) {
             output.push(JointRows {
                 entity,
+                order: solve_key(&(entity, order)),
                 kind,
                 bodies,
                 slot: output.len(),
@@ -1578,7 +1586,7 @@ fn collect_rows<J>(
             });
         }
     }
-    output[start..].sort_unstable_by_key(|joint| joint.entity.index());
+    output[start..].sort_unstable_by_key(|joint| joint.order);
 }
 
 /// Tell each joint where contact passes accumulate its drive impulse.
@@ -1587,19 +1595,19 @@ fn articulated_slots(
     hinges: &mut JointQuery<RevoluteJoint, RevoluteJointSolverData>,
     joints: &[JointRows],
 ) {
-    for (_, _, mut data) in sliders.iter_mut() {
+    for (_, _, _, mut data) in sliders.iter_mut() {
         data.drive.slot = None;
     }
-    for (_, _, mut data) in hinges.iter_mut() {
+    for (_, _, _, mut data) in hinges.iter_mut() {
         data.drive.slot = None;
     }
     for joint in joints.iter().filter(|joint| joint.drive.is_some()) {
         let slot = Some(joint.slot);
         if joint.kind == JointKind::Prismatic {
-            if let Ok((_, _, mut data)) = sliders.get_mut(joint.entity) {
+            if let Ok((_, _, _, mut data)) = sliders.get_mut(joint.entity) {
                 data.drive.slot = slot;
             }
-        } else if let Ok((_, _, mut data)) = hinges.get_mut(joint.entity) {
+        } else if let Ok((_, _, _, mut data)) = hinges.get_mut(joint.entity) {
             data.drive.slot = slot;
         }
     }
@@ -1636,10 +1644,10 @@ fn prepare_mechanisms(
     joints.clear();
     relaxed.clear();
     let substep = time.delta_secs() / substeps.0 as f32;
-    for (_, slider, mut data) in sliders.iter_mut() {
+    for (_, _, slider, mut data) in sliders.iter_mut() {
         data.drive.assign(slider.has_position_drive());
     }
-    for (_, hinge, mut data) in hinges.iter_mut() {
+    for (_, _, hinge, mut data) in hinges.iter_mut() {
         data.drive.assign(hinge.has_position_drive());
     }
     collect_rows(
@@ -1731,15 +1739,15 @@ fn build_driven_trees(
             let slider_drive = joint.kind == JointKind::Prismatic
                 && sliders
                     .get(joint.entity)
-                    .is_ok_and(|(_, slider, _)| slider.has_position_drive());
+                    .is_ok_and(|(_, _, slider, _)| slider.has_position_drive());
             let hinge_drive = joint.kind == JointKind::Revolute
                 && hinges
                     .get(joint.entity)
-                    .is_ok_and(|(_, hinge, _)| hinge.has_position_drive());
+                    .is_ok_and(|(_, _, hinge, _)| hinge.has_position_drive());
             let held = match joint.kind {
                 JointKind::Fixed => None,
-                JointKind::Prismatic => sliders.get(joint.entity).ok().map(|s| s.2.drive.held),
-                JointKind::Revolute => hinges.get(joint.entity).ok().map(|h| h.2.drive.held),
+                JointKind::Prismatic => sliders.get(joint.entity).ok().map(|s| s.3.drive.held),
+                JointKind::Revolute => hinges.get(joint.entity).ok().map(|h| h.3.drive.held),
             };
             MechanismJoint {
                 held: held.unwrap_or_default(),
@@ -1754,10 +1762,10 @@ fn build_driven_trees(
         })
         .collect();
     driven.build(&mechanism_joints, solver_bodies.len());
-    for (_, _, mut data) in sliders.iter_mut() {
+    for (_, _, _, mut data) in sliders.iter_mut() {
         data.drive.assign(false);
     }
-    for (_, _, mut data) in hinges.iter_mut() {
+    for (_, _, _, mut data) in hinges.iter_mut() {
         data.drive.assign(false);
     }
     for (slot, sprung) in driven.joints() {
@@ -1774,7 +1782,7 @@ fn build_driven_trees(
         let (gradient, drive, rotor, axis) = match joint.kind {
             JointKind::Fixed => continue,
             JointKind::Prismatic => {
-                let Ok((_, slider, mut data)) = sliders.get_mut(joint.entity) else {
+                let Ok((_, _, slider, mut data)) = sliders.get_mut(joint.entity) else {
                     continue;
                 };
                 data.drive.assign(true);
@@ -1782,7 +1790,7 @@ fn build_driven_trees(
                 (data.slide(state).0, drive, None, data.drive.held.state)
             }
             JointKind::Revolute => {
-                let Ok((_, hinge, mut data)) = hinges.get_mut(joint.entity) else {
+                let Ok((_, _, hinge, mut data)) = hinges.get_mut(joint.entity) else {
                     continue;
                 };
                 data.drive.assign(true);
@@ -1813,6 +1821,7 @@ fn prepare_contact_responses(
     mut driven: ResMut<DrivenTrees>,
     solver_bodies: Res<SolverBodies>,
     contact_graph: Res<ContactGraph>,
+    orders: SolveOrders,
     mut graph: ResMut<ConstraintGraph>,
 ) {
     let ArticulatedContacts {
@@ -1877,7 +1886,8 @@ fn prepare_contact_responses(
         let colliders = contact_graph
             .get_by_id(constraint.contact_id)
             .map(|(_, pair)| {
-                let [a, b] = [pair.collider1, pair.collider2].map(Entity::index);
+                let [a, b] = [pair.collider1, pair.collider2]
+                    .map(|collider| solve_key_of(&orders, collider));
                 (a.min(b), a.max(b))
             });
         (colliders, constraint.manifold_index)

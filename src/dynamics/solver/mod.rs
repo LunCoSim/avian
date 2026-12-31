@@ -3,11 +3,14 @@
 //! See [`SolverPlugins`] for a plugin group that contains Avian's default solver plugins.
 
 mod plugin;
+pub use order::SolveOrder;
+pub(crate) use order::{SolveKey, SolveOrders, solve_key, solve_key_of};
 pub use plugin::*;
 
 pub mod constraint_graph;
 pub mod contact;
 pub mod islands;
+mod order;
 pub mod schedule;
 pub mod softness_parameters;
 pub mod solver_body;

@@ -31,8 +31,10 @@ use crate::{
     dynamics::{
         joints::joint_graph::JointGraph,
         solver::{
+            SolveKey, SolveOrder,
             constraint_graph::ConstraintGraph,
             islands::{BodyIslandNode, IslandId, PhysicsIslands},
+            solve_key,
             solver_body::{SolverBodies, SolverBodyIndex},
         },
     },
@@ -190,6 +192,7 @@ fn update_sleeping_states(
     mut query: Query<
         (
             Entity,
+            Option<&SolveOrder>,
             &mut SleepTimer,
             &SleepThreshold,
             &SolverBodyIndex,
@@ -207,12 +210,12 @@ fn update_sleeping_states(
     islands.split_candidate_sleep_timer = 0.0;
     // The body that set the current split candidate. Equal sleep timers are
     // common (bodies that come to rest on the same step), so ties are broken
-    // by entity rather than by query iteration order, which depends on
+    // by solve order rather than by query iteration order, which depends on
     // archetype creation order and is not part of the simulation state.
-    let mut split_candidate_body: Option<Entity> = None;
+    let mut split_candidate_body: Option<SolveKey> = None;
 
     // TODO: This would be nice to do in parallel.
-    for (entity, mut sleep_timer, sleep_threshold, index, island_data) in query.iter_mut() {
+    for (entity, order, mut sleep_timer, sleep_threshold, index, island_data) in query.iter_mut() {
         let Some(solver_body) = solver_bodies.get(*index) else {
             continue;
         };
@@ -245,12 +248,12 @@ fn update_sleeping_states(
             // The body wants to sleep, but its island needs splitting first.
             let sleepier = sleep_timer.0 > islands.split_candidate_sleep_timer
                 || (sleep_timer.0 == islands.split_candidate_sleep_timer
-                    && split_candidate_body.is_some_and(|body| entity.to_bits() < body.to_bits()));
+                    && split_candidate_body.is_some_and(|body| solve_key(&(entity, order)) < body));
             if sleepier {
                 // This island is now the sleepiest candidate for splitting.
                 islands.split_candidate = Some(island_data.island_id);
                 islands.split_candidate_sleep_timer = sleep_timer.0;
-                split_candidate_body = Some(entity);
+                split_candidate_body = Some(solve_key(&(entity, order)));
             }
         }
     }

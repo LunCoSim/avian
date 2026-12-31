@@ -7,7 +7,10 @@ use crate::{
     },
     collision::{CollisionDiagnostics, contact_types::ContactEdgeFlags},
     data_structures::pair_key::PairKey,
-    dynamics::joints::joint_graph::JointGraph,
+    dynamics::{
+        joints::joint_graph::JointGraph,
+        solver::{SolveOrders, solve_key_of},
+    },
     prelude::*,
 };
 use bevy::{
@@ -55,6 +58,7 @@ fn collect_collision_pairs<H: CollisionHooks>(
     par_commands: ParallelCommands,
     mut contact_graph: ResMut<ContactGraph>,
     joint_graph: Res<JointGraph>,
+    orders: SolveOrders,
     mut diagnostics: ResMut<CollisionDiagnostics>,
 ) where
     for<'w, 's> SystemParamItem<'w, 's, H>: CollisionHooks,
@@ -168,6 +172,17 @@ fn collect_collision_pairs<H: CollisionHooks>(
     for mut chunk in pairs {
         broad_collision_pairs.append(&mut chunk);
     }
+
+    // The order of the trees follows the history of the scene. Which collider comes first
+    // in a pair, and the order in which pairs enter the graph, both reach the solver.
+    let key_of =
+        |key: ColliderTreeProxyKey| solve_key_of(&orders, trees.get_proxy(key).unwrap().collider);
+    for (first, second) in &mut broad_collision_pairs {
+        if key_of(*second) < key_of(*first) {
+            core::mem::swap(first, second);
+        }
+    }
+    broad_collision_pairs.sort_by_cached_key(|(first, second)| (key_of(*first), key_of(*second)));
 
     // Add the found collision pairs to the contact graph.
     for (proxy_key1, proxy_key2) in broad_collision_pairs {

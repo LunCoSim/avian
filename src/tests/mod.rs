@@ -15,6 +15,8 @@ use core::time::Duration;
 
 #[cfg(all(feature = "2d", feature = "enhanced-determinism"))]
 mod determinism_2d;
+#[cfg(all(feature = "3d", feature = "default-collider", feature = "xpbd_joints"))]
+mod solve_order_3d;
 
 fn create_app() -> App {
     let mut app = App::new();

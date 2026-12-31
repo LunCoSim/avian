@@ -5,7 +5,9 @@ use crate::{
     dynamics::{
         joints::EntityConstraint,
         solver::{
+            SolveOrder,
             schedule::SubstepSolverSystems,
+            solve_key,
             solver_body::{
                 SolverBodies, SolverBodiesAccess, SolverBody, SolverBodyIndex, SolverBodyInertia,
             },
@@ -200,15 +202,30 @@ fn relax_joint_contact_velocities(
     mut solver_bodies: ResMut<SolverBodies>,
     body_indices: Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
     mut fixed: Query<
-        (Entity, &mut FixedJoint, &mut FixedJointSolverData),
+        (
+            Entity,
+            Option<&SolveOrder>,
+            &mut FixedJoint,
+            &mut FixedJointSolverData,
+        ),
         (Without<RigidBody>, Without<JointDisabled>),
     >,
     mut sliders: Query<
-        (Entity, &mut PrismaticJoint, &mut PrismaticJointSolverData),
+        (
+            Entity,
+            Option<&SolveOrder>,
+            &mut PrismaticJoint,
+            &mut PrismaticJointSolverData,
+        ),
         (Without<RigidBody>, Without<JointDisabled>),
     >,
     mut hinges: Query<
-        (Entity, &mut RevoluteJoint, &mut RevoluteJointSolverData),
+        (
+            Entity,
+            Option<&SolveOrder>,
+            &mut RevoluteJoint,
+            &mut RevoluteJointSolverData,
+        ),
         (Without<RigidBody>, Without<JointDisabled>),
     >,
     mut graph: ResMut<crate::dynamics::solver::constraint_graph::ConstraintGraph>,
@@ -227,9 +244,9 @@ fn relax_joint_contact_velocities(
     let dt = time.delta_secs();
     let mut coupled_islands: smallvec::SmallVec<[_; 8]> = fixed
         .iter()
-        .map(|(_, joint, _)| joint.entities())
-        .chain(sliders.iter().map(|(_, joint, _)| joint.entities()))
-        .chain(hinges.iter().map(|(_, joint, _)| joint.entities()))
+        .map(|(_, _, joint, _)| joint.entities())
+        .chain(sliders.iter().map(|(_, _, joint, _)| joint.entities()))
+        .chain(hinges.iter().map(|(_, _, joint, _)| joint.entities()))
         .flatten()
         .filter_map(|body| body_islands.get(body).ok().map(|node| node.island_id()))
         .collect();
@@ -239,21 +256,21 @@ fn relax_joint_contact_velocities(
     // order. No structural changes can occur until these query items are released.
     let mut fixed: Vec<_> = fixed
         .iter_mut()
-        .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
+        .sort_unstable_by_key::<(Entity, Option<&SolveOrder>), _>(solve_key)
         .filter(|(entity, ..)| !driven.relaxes(*entity))
-        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
+        .filter_map(|(_, _, joint, data)| bind_joint_bodies((joint, data), &body_indices))
         .collect();
     let mut sliders: Vec<_> = sliders
         .iter_mut()
-        .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
+        .sort_unstable_by_key::<(Entity, Option<&SolveOrder>), _>(solve_key)
         .filter(|(entity, ..)| !driven.relaxes(*entity))
-        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
+        .filter_map(|(_, _, joint, data)| bind_joint_bodies((joint, data), &body_indices))
         .collect();
     let mut hinges: Vec<_> = hinges
         .iter_mut()
-        .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
+        .sort_unstable_by_key::<(Entity, Option<&SolveOrder>), _>(solve_key)
         .filter(|(entity, ..)| !driven.relaxes(*entity))
-        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
+        .filter_map(|(_, _, joint, data)| bind_joint_bodies((joint, data), &body_indices))
         .collect();
     // Contact and island membership is immutable during these coupled passes.
     // Select each color once, retaining the native constraint rows and order.
@@ -375,26 +392,26 @@ pub fn prepare_xpbd_joint<
 
 /// Iterates through the XPBD joints of a given type and solves them.
 ///
-/// Corrections execute in ascending live entity-index order, independently of
-/// archetype table packing. Deterministic replay still requires deterministic
-/// entity creation and topology changes by the application.
+/// Corrections execute in [`SolveOrder`], independently of archetype table packing.
 pub fn solve_xpbd_joint<
     C: Component<Mutability = Mutable> + EntityConstraint<2> + XpbdConstraint<2>,
 >(
     mut solver_bodies: ResMut<SolverBodies>,
     body_indices: Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
-    mut joints: Query<(&mut C, &mut C::SolverData), (Without<RigidBody>, Without<JointDisabled>)>,
+    mut joints: Query<
+        (Entity, Option<&SolveOrder>, &mut C, &mut C::SolverData),
+        (Without<RigidBody>, Without<JointDisabled>),
+    >,
     time: Res<Time>,
     #[cfg(feature = "3d")] mut articulated: ResMut<super::articulated::ArticulatedContacts>,
 ) where
     C::SolverData: Component<Mutability = Mutable>,
 {
-    // Joint corrections share body state. Order by live entity slot index,
-    // independently of ECS table packing and Entity's opaque bit encoding.
+    // Joint corrections share body state, so their order is part of the result.
     let mut joints: Vec<_> = joints
         .iter_mut()
-        .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
-        .filter_map(|joint| bind_joint_bodies(joint, &body_indices))
+        .sort_unstable_by_key::<(Entity, Option<&SolveOrder>), _>(solve_key)
+        .filter_map(|(_, _, joint, data)| bind_joint_bodies((joint, data), &body_indices))
         .collect();
     #[cfg(feature = "3d")]
     apply_joint_pass_by_assembly::<C>(

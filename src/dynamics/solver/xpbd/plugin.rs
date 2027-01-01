@@ -237,24 +237,24 @@ fn relax_joint_contact_velocities(
     coupled_islands.dedup();
     // All relaxation passes share one component borrow, body binding and joint
     // order. No structural changes can occur until these query items are released.
-    let mut fixed: Vec<_> = fixed
-        .iter_mut()
-        .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
-        .filter(|(entity, ..)| !driven.relaxes(*entity))
-        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
-        .collect();
-    let mut sliders: Vec<_> = sliders
-        .iter_mut()
-        .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
-        .filter(|(entity, ..)| !driven.relaxes(*entity))
-        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
-        .collect();
-    let mut hinges: Vec<_> = hinges
-        .iter_mut()
-        .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
-        .filter(|(entity, ..)| !driven.relaxes(*entity))
-        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), &body_indices))
-        .collect();
+    let mut fixed = bind_in_order(
+        fixed
+            .iter_mut()
+            .filter(|(entity, ..)| !driven.relaxes(*entity)),
+        &body_indices,
+    );
+    let mut sliders = bind_in_order(
+        sliders
+            .iter_mut()
+            .filter(|(entity, ..)| !driven.relaxes(*entity)),
+        &body_indices,
+    );
+    let mut hinges = bind_in_order(
+        hinges
+            .iter_mut()
+            .filter(|(entity, ..)| !driven.relaxes(*entity)),
+        &body_indices,
+    );
     // Contact and island membership is immutable during these coupled passes.
     // Select each color once, retaining the native constraint rows and order.
     let selection_started = crate::utils::Instant::now();
@@ -383,19 +383,16 @@ pub fn solve_xpbd_joint<
 >(
     mut solver_bodies: ResMut<SolverBodies>,
     body_indices: Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
-    mut joints: Query<(&mut C, &mut C::SolverData), (Without<RigidBody>, Without<JointDisabled>)>,
+    mut joints: Query<
+        (Entity, &mut C, &mut C::SolverData),
+        (Without<RigidBody>, Without<JointDisabled>),
+    >,
     time: Res<Time>,
     #[cfg(feature = "3d")] mut articulated: ResMut<super::articulated::ArticulatedContacts>,
 ) where
     C::SolverData: Component<Mutability = Mutable>,
 {
-    // Joint corrections share body state. Order by live entity slot index,
-    // independently of ECS table packing and Entity's opaque bit encoding.
-    let mut joints: Vec<_> = joints
-        .iter_mut()
-        .sort_unstable_by_key::<Entity, _>(|entity| entity.index())
-        .filter_map(|joint| bind_joint_bodies(joint, &body_indices))
-        .collect();
+    let mut joints = bind_in_order(joints.iter_mut(), &body_indices);
     #[cfg(feature = "3d")]
     apply_joint_pass_by_assembly::<C>(
         &mut solver_bodies,
@@ -445,6 +442,30 @@ where
         .ok()?
         .map(|index| index.copied().unwrap_or(SolverBodyIndex::INVALID));
     (indices[0] != indices[1]).then_some((joint, data, indices))
+}
+
+/// Bind joints in the order in which a pass solves them.
+///
+/// Joint corrections share body state, so the order is that of the live entity slots,
+/// independently of ECS table packing and [`Entity`]'s opaque bit encoding. The bound
+/// joints are sorted rather than the query: a query sort builds a new query state from
+/// every archetype of the world, and this runs in each substep.
+fn bind_in_order<
+    'a,
+    C: Component<Mutability = Mutable> + EntityConstraint<2> + XpbdConstraint<2>,
+>(
+    joints: impl Iterator<Item = (Entity, Mut<'a, C>, Mut<'a, C::SolverData>)>,
+    body_indices: &Query<Option<&SolverBodyIndex>, (With<RigidBody>, Without<RigidBodyDisabled>)>,
+) -> Vec<BoundJoint<'a, C>>
+where
+    C::SolverData: Component<Mutability = Mutable>,
+{
+    let mut joints: Vec<_> = joints.collect();
+    joints.sort_unstable_by_key(|(entity, ..)| entity.index());
+    joints
+        .into_iter()
+        .filter_map(|(_, joint, data)| bind_joint_bodies((joint, data), body_indices))
+        .collect()
 }
 
 fn apply_xpbd_joint_pass<

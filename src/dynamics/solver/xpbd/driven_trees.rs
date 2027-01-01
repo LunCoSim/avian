@@ -52,8 +52,7 @@
 use super::{
     articulated::{
         self, ArticulatedContacts, AxisState, HeldAxis, JointKind, SprungAxis,
-        articulated_constraints, factorize, find, solve_articulated, substitute,
-        warm_start_articulated,
+        articulated_constraints, factorize, solve_articulated, substitute, warm_start_articulated,
     },
     joints::*,
     plugin::JointVelocitySolverConfig,
@@ -143,6 +142,47 @@ fn add_transposed(target: &mut Spatial, block: &Block, vector: &Spatial) {
     }
 }
 
+/// `target += a * b`.
+#[inline(always)]
+fn add_product(target: &mut Block, a: &Block, b: &Block) {
+    for row in 0..6 {
+        for inner in 0..6 {
+            for column in 0..6 {
+                target[row][column] += a[row][inner] * b[inner][column];
+            }
+        }
+    }
+}
+
+/// `target += aᵀ * b`.
+#[inline(always)]
+fn add_transposed_product(target: &mut Block, a: &Block, b: &Block) {
+    for inner in 0..6 {
+        for row in 0..6 {
+            for column in 0..6 {
+                target[row][column] += a[inner][row] * b[inner][column];
+            }
+        }
+    }
+}
+
+/// [`apply_mass`] for each column of `b`.
+#[inline(always)]
+fn add_mass_product(target: &mut Block, mass: &Block, b: &Block) {
+    for row in 0..3 {
+        for column in 0..6 {
+            target[row][column] += mass[row][row] * b[row][column];
+        }
+    }
+    for row in 3..6 {
+        for inner in 3..6 {
+            for column in 0..6 {
+                target[row][column] += mass[row][inner] * b[inner][column];
+            }
+        }
+    }
+}
+
 fn spatial(linear: Vec3, angular: Vec3) -> Spatial {
     [
         linear.x.into(),
@@ -219,6 +259,23 @@ impl Factor {
             for j in 0..i {
                 for column in 0..6 {
                     current[column] -= lower[i][j] * rows[j][column];
+                }
+            }
+            rows[i] = current.map(|value| value * lower[i][i]);
+        }
+        rows
+    }
+
+    /// [`Self::solve`] for each column of `rows`.
+    #[inline(always)]
+    fn solve_columns(&self, rows: Block) -> Block {
+        let lower = &self.0;
+        let mut rows = self.reduce_columns(rows);
+        for i in (0..6).rev() {
+            let mut current = rows[i];
+            for j in i + 1..6 {
+                for column in 0..6 {
+                    current[column] -= lower[j][i] * rows[j][column];
                 }
             }
             rows[i] = current.map(|value| value * lower[i][i]);
@@ -922,21 +979,30 @@ impl TreeJoint {
     fn prepare(&mut self, gradients: &[[Vec3; 4]; 6], axis: Axis) {
         self.report = [0.0; 6];
         self.stop_report = 0.0;
-        self.gradients = *gradients;
+        let mut gradients = *gradients;
         if let Some(stops) = axis.stops {
-            self.gradients[self.axis_index()] = stops.gradient;
+            gradients[self.axis_index()] = stops.gradient;
         }
-        self.parent_rows = core::array::from_fn(|row| self.gradient(row, self.parent_side));
-        self.child_rows = core::array::from_fn(|row| self.gradient(row, 1 - self.parent_side));
+        self.set_gradients(gradients);
         if self.kind != JointKind::Fixed {
             self.set_axis(axis);
         }
     }
 
-    /// Prepare the axis row. An axis that nothing resists is free.
+    fn set_gradients(&mut self, gradients: [[Vec3; 4]; 6]) {
+        self.gradients = gradients;
+        self.parent_rows = core::array::from_fn(|row| self.gradient(row, self.parent_side));
+        self.child_rows = core::array::from_fn(|row| self.gradient(row, 1 - self.parent_side));
+    }
+
     fn set_axis(&mut self, axis: Axis) {
         self.axis = axis;
-        self.row = axis.row();
+        self.set_row(axis.row());
+    }
+
+    /// Prepare the axis row. An axis that nothing resists is free.
+    fn set_row(&mut self, axis_row: AxisRow) {
+        self.row = axis_row;
         let row = self.axis_index();
         let part = |side| {
             if self.row.active {
@@ -1003,6 +1069,273 @@ fn body_velocity(solver_bodies: &DisjointBodies, body: SolverBodyIndex) -> Spati
     spatial(body.linear_velocity, body.angular_velocity)
 }
 
+/// A joint in the order of elimination.
+#[derive(Clone, Copy, Debug)]
+struct Link {
+    joint: usize,
+    /// The body the joint is eliminated into and the body it hangs on it. The latter is
+    /// absent for a joint to a body that nothing can move.
+    parent: usize,
+    child: Option<usize>,
+    /// Which of the joint's two sides is the parent.
+    parent_side: usize,
+}
+
+/// Order the joints of a mechanism for elimination, leaves first, from the movable bodies
+/// on their two sides. The joints that span the mechanism come first, and their number is
+/// returned too. Those after them close a loop.
+///
+/// The order follows the arguments alone.
+fn elimination_order(body_count: usize, joints: &[[Option<usize>; 2]]) -> (Vec<Link>, usize) {
+    let mut links = Vec::with_capacity(joints.len());
+    let mut around: Vec<Vec<usize>> = vec![Vec::new(); body_count];
+    for (joint, bodies) in joints.iter().enumerate() {
+        match *bodies {
+            [Some(a), Some(b)] => {
+                around[a].push(joint);
+                around[b].push(joint);
+            }
+            // It only stiffens its one body, so it can be eliminated first.
+            [Some(parent), None] | [None, Some(parent)] => links.push(Link {
+                joint,
+                parent,
+                child: None,
+                parent_side: usize::from(bodies[0].is_none()),
+            }),
+            [None, None] => {}
+        }
+    }
+
+    // Hang the tree from the body with most joints, breadth first, and eliminate backwards.
+    let grounded = links.len();
+    let mut roots: Vec<_> = (0..body_count).collect();
+    roots.sort_by_key(|body| core::cmp::Reverse(around[*body].len()));
+    let mut spans = vec![false; joints.len()];
+    let mut reached = vec![false; body_count];
+    let mut queue = Vec::with_capacity(body_count);
+    for root in roots {
+        if reached[root] {
+            continue;
+        }
+        reached[root] = true;
+        let mut next = queue.len();
+        queue.push(root);
+        while let Some(parent) = queue.get(next).copied() {
+            next += 1;
+            for &joint in &around[parent] {
+                let parent_side = usize::from(joints[joint][0] != Some(parent));
+                let child = joints[joint][1 - parent_side];
+                if let Some(body) = child.filter(|body| !reached[*body]) {
+                    reached[body] = true;
+                    spans[joint] = true;
+                    queue.push(body);
+                    links.push(Link {
+                        joint,
+                        parent,
+                        child,
+                        parent_side,
+                    });
+                }
+            }
+        }
+    }
+    links[grounded..].reverse();
+    let spanning = links.len();
+    for (joint, bodies) in joints.iter().enumerate() {
+        if let [Some(parent), child @ Some(_)] = *bodies
+            && !spans[joint]
+        {
+            links.push(Link {
+                joint,
+                parent,
+                child,
+                parent_side: 0,
+            });
+        }
+    }
+    (links, spanning)
+}
+
+/// A joint of a mechanism whose response to impulses is asked for.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ResponseJoint<'a> {
+    pub entity: Entity,
+    pub kind: JointKind,
+    pub solver_bodies: [SolverBodyIndex; 2],
+    /// The bodies by their place in the mechanism, without those that nothing can move.
+    pub bodies: [Option<usize>; 2],
+    pub gradients: &'a [[Vec3; 4]; 6],
+    /// Softness of the free axis, or `None` if nothing resists it.
+    pub axis: Option<f64>,
+}
+
+/// The velocities and joint impulses that follow from a unit impulse on one body.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Response {
+    /// Velocity of each body, with a column for each direction of the impulse.
+    pub velocities: Vec<Block>,
+    /// Impulse of each row of each joint.
+    pub impulses: Vec<Block>,
+    /// Velocities before the joints act.
+    start: Vec<Block>,
+    /// Impulse of the joints on each body.
+    pushed: Vec<Block>,
+    /// Which bodies move before the joints act, or through the joints eliminated so far.
+    moved: Vec<bool>,
+}
+
+impl DrivenTree {
+    /// The factored tree of a mechanism, to ask for its response. Its bodies are given by
+    /// index and inverse mass.
+    pub(super) fn for_response(
+        bodies: impl Iterator<Item = (SolverBodyIndex, Block)>,
+        joints: &[ResponseJoint],
+    ) -> Self {
+        let bodies: Vec<_> = bodies
+            .map(|(index, mass)| TreeBody {
+                mass,
+                ..TreeBody::new(index)
+            })
+            .collect();
+        let ends: Vec<_> = joints.iter().map(|joint| joint.bodies).collect();
+        let (links, spanning) = elimination_order(bodies.len(), &ends);
+        let joints = links
+            .into_iter()
+            .map(|link| {
+                let rows = &joints[link.joint];
+                let mut joint =
+                    TreeJoint::new(rows.entity, link.joint, rows.kind, rows.solver_bodies, link);
+                joint.set_gradients(*rows.gradients);
+                if rows.kind != JointKind::Fixed {
+                    joint.set_row(AxisRow {
+                        softness: rows.axis.unwrap_or_default(),
+                        active: rows.axis.is_some(),
+                        ..Default::default()
+                    });
+                }
+                joint
+            })
+            .collect();
+        let mut tree = Self {
+            bodies,
+            joints,
+            spanning,
+            ..Default::default()
+        };
+        tree.factor(0);
+        tree.factor_closing();
+        tree
+    }
+
+    /// Solve the mechanism for a unit impulse on `body` in each direction.
+    pub(super) fn respond(&self, body: usize, response: &mut Response) {
+        response.start.clear();
+        response.start.resize(self.bodies.len(), [[0.0; 6]; 6]);
+        response.moved.clear();
+        response.moved.resize(self.bodies.len(), false);
+        response.start[body] = self.bodies[body].mass;
+        response.moved[body] = true;
+        response.impulses.resize(self.joints.len(), [[0.0; 6]; 6]);
+        self.sweep_columns(response);
+        let closing = &self.joints[self.spanning..];
+        if closing.is_empty() {
+            return;
+        }
+        let count = 6 * closing.len();
+        let mut columns = vec![0.0; count];
+        let mut impulses = vec![[[0.0; 6]; 6]; closing.len()];
+        for column in 0..6 {
+            for (joint, values) in closing.iter().zip(columns.chunks_exact_mut(6)) {
+                for (row, value) in values.iter_mut().enumerate() {
+                    *value = -joint
+                        .sides()
+                        .map(|(body, rows)| {
+                            let velocity = &response.velocities[body];
+                            dot(&rows[row], &velocity.map(|velocity| velocity[column]))
+                        })
+                        .sum::<f64>();
+                }
+            }
+            substitute(&self.closing, count, &mut columns);
+            for (impulse, values) in impulses.iter_mut().zip(columns.chunks_exact(6)) {
+                for row in 0..6 {
+                    impulse[row][column] = values[row];
+                }
+            }
+        }
+        // The closing joints act on the opened loops as known impulses.
+        response.moved.fill(false);
+        response.moved[body] = true;
+        for (joint, impulse) in closing.iter().zip(&impulses) {
+            for (body, rows) in joint.sides() {
+                let mut change = [[0.0; 6]; 6];
+                add_transposed_product(&mut change, rows, impulse);
+                add_mass_product(&mut response.start[body], &self.bodies[body].mass, &change);
+                response.moved[body] = true;
+            }
+        }
+        self.sweep_columns(response);
+        for (joint, impulse) in closing.iter().zip(impulses) {
+            response.impulses[joint.slot] = impulse;
+        }
+    }
+
+    /// [`Self::sweep`] for six columns at once. Joints that the impulse has not reached
+    /// are skipped on the way to the root.
+    fn sweep_columns(&self, response: &mut Response) {
+        let Response {
+            velocities,
+            impulses,
+            start,
+            pushed,
+            moved,
+        } = response;
+        velocities.clone_from(start);
+        pushed.clear();
+        pushed.resize(self.bodies.len(), [[0.0; 6]; 6]);
+        let joints = &self.joints[..self.spanning];
+        for joint in joints {
+            let mut error = [[0.0; 6]; 6];
+            let mut reached = false;
+            for (body, rows) in joint.sides() {
+                if moved[body] {
+                    add_product(&mut error, rows, &velocities[body]);
+                    reached = true;
+                }
+            }
+            let impulse = &mut impulses[joint.slot];
+            if !reached {
+                *impulse = [[0.0; 6]; 6];
+                continue;
+            }
+            *impulse = joint
+                .factor
+                .solve_columns(error.map(|row| row.map(|value| -value)));
+            add_transposed_product(&mut velocities[joint.parent], &joint.coupling, impulse);
+            moved[joint.parent] = true;
+        }
+        for joint in joints.iter().rev() {
+            let impulse = &mut impulses[joint.slot];
+            let mut change = [[0.0; 6]; 6];
+            add_product(&mut change, &joint.coupling, &pushed[joint.parent]);
+            let change = joint.factor.solve_columns(change);
+            for row in 0..6 {
+                for column in 0..6 {
+                    impulse[row][column] -= change[row][column];
+                }
+            }
+            for (body, rows) in joint.sides() {
+                add_transposed_product(&mut pushed[body], rows, impulse);
+            }
+        }
+        velocities.clone_from(start);
+        for (body, (velocity, pushed)) in self.bodies.iter().zip(velocities.iter_mut().zip(pushed))
+        {
+            add_mass_product(velocity, &body.mass, pushed);
+        }
+    }
+}
+
 /// The mechanisms of this step that a position drive acts on.
 #[derive(Resource, Default)]
 pub(crate) struct DrivenTrees {
@@ -1066,79 +1399,39 @@ impl DrivenTrees {
             self.trees[*tree].sprung |= joint.kind == JointKind::Prismatic;
         }
 
-        // Number the bodies of each tree and choose the joints that span it. A joint to
-        // an immovable body only stiffens its one body, so it can be eliminated first.
+        // Number the bodies of each tree and collect its joints.
         let mut slots = vec![NONE; body_count];
-        let mut spanning: Vec<Vec<usize>> = vec![Vec::new(); self.trees.len()];
-        let mut closing: Vec<Vec<usize>> = spanning.clone();
-        let mut group: Vec<u32> = (0..body_count as u32).collect();
+        let mut members: Vec<Vec<usize>> = vec![Vec::new(); self.trees.len()];
+        let mut ends: Vec<Vec<[Option<usize>; 2]>> = vec![Vec::new(); self.trees.len()];
         for (index, joint) in joints.iter().enumerate() {
             let tree = tree_of_root[joint.root as usize];
             if tree == NONE {
                 continue;
             }
-            let DrivenTree {
-                bodies,
-                joints: eliminated,
-                ..
-            } = &mut self.trees[tree];
-            for side in 0..2 {
+            let bodies = &mut self.trees[tree].bodies;
+            members[tree].push(index);
+            ends[tree].push(core::array::from_fn(|side| {
                 let body = joint.bodies[side];
-                if joint.movable[side] && slots[body.0 as usize] == NONE {
-                    slots[body.0 as usize] = bodies.len();
-                    bodies.push(TreeBody::new(body));
-                }
-            }
-            if joint.movable == [true; 2] {
-                let [a, b] = joint.bodies.map(|body| find(&mut group, body.0));
-                if a == b {
-                    closing[tree].push(index);
-                } else {
-                    group[a.max(b) as usize] = a.min(b);
-                    spanning[tree].push(index);
-                }
-            } else {
-                let side = usize::from(!joint.movable[0]);
-                let parent = slots[joint.bodies[side].0 as usize];
-                eliminated.push(TreeJoint::new(joint, parent, None, side));
-            }
-        }
-
-        // Hang the tree from its first body, breadth first, and eliminate backwards.
-        for ((tree, spanning), closing) in self.trees.iter_mut().zip(spanning).zip(closing) {
-            let local = |joint: &MechanismJoint| joint.bodies.map(|body| slots[body.0 as usize]);
-            let mut around: Vec<Vec<usize>> = vec![Vec::new(); tree.bodies.len()];
-            for index in spanning {
-                for body in local(&joints[index]) {
-                    around[body].push(index);
-                }
-            }
-            let grounded = tree.joints.len();
-            let mut reached = vec![false; tree.bodies.len()];
-            let mut queue = vec![0];
-            reached[0] = true;
-            let mut next = 0;
-            while let Some(parent) = queue.get(next).copied() {
-                next += 1;
-                for index in &around[parent] {
-                    let joint = &joints[*index];
-                    let side = usize::from(local(joint)[0] != parent);
-                    let child = local(joint)[1 - side];
-                    if !reached[child] {
-                        reached[child] = true;
-                        queue.push(child);
-                        tree.joints
-                            .push(TreeJoint::new(joint, parent, Some(child), side));
+                joint.movable[side].then(|| {
+                    let slot = &mut slots[body.0 as usize];
+                    if *slot == NONE {
+                        *slot = bodies.len();
+                        bodies.push(TreeBody::new(body));
                     }
+                    *slot
+                })
+            }));
+        }
+        for ((tree, members), ends) in self.trees.iter_mut().zip(members).zip(ends) {
+            let (links, spanning) = elimination_order(tree.bodies.len(), &ends);
+            tree.spanning = spanning;
+            tree.joints.extend(links.into_iter().map(|link| {
+                let joint = &joints[members[link.joint]];
+                TreeJoint {
+                    held: joint.held,
+                    ..TreeJoint::new(joint.entity, joint.slot, joint.kind, joint.bodies, link)
                 }
-            }
-            tree.joints[grounded..].reverse();
-            tree.spanning = tree.joints.len();
-            for index in closing {
-                let [parent, child] = local(&joints[index]);
-                tree.joints
-                    .push(TreeJoint::new(&joints[index], parent, Some(child), 0));
-            }
+            }));
         }
         let sprung = self.trees.iter().filter(|tree| tree.sprung);
         self.relaxed = sprung
@@ -1214,15 +1507,21 @@ impl TreeBody {
 }
 
 impl TreeJoint {
-    fn new(joint: &MechanismJoint, parent: usize, child: Option<usize>, side: usize) -> Self {
+    fn new(
+        entity: Entity,
+        slot: usize,
+        kind: JointKind,
+        solver_bodies: [SolverBodyIndex; 2],
+        link: Link,
+    ) -> Self {
         Self {
-            entity: joint.entity,
-            slot: joint.slot,
-            kind: joint.kind,
-            parent,
-            child,
-            parent_side: side,
-            solver_bodies: joint.bodies,
+            entity,
+            slot,
+            kind,
+            parent: link.parent,
+            child: link.child,
+            parent_side: link.parent_side,
+            solver_bodies,
             gradients: [[Vec3::ZERO; 4]; 6],
             parent_rows: [[0.0; 6]; 6],
             child_rows: [[0.0; 6]; 6],
@@ -1232,7 +1531,7 @@ impl TreeJoint {
             axis: Axis::default(),
             row: AxisRow::default(),
             impulse: [0.0; 6],
-            held: joint.held,
+            held: HeldAxis::default(),
             velocity: 0.0,
             report: [0.0; 6],
             stop_report: 0.0,
